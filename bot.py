@@ -85,7 +85,7 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • /file: مثل /file ملخص قانون العقوبات — يطلعلك ملف Word جاهز
 • /img: مثل /img رسمة خلية نبات — يولد صورة
 • /id: يعرض رقم حسابك
-• /stats: إحصائيات الاستخدام (للمالك)
+• /stats و /users و /chat: إحصائيات ومستخدمين ومحادثات (للمالك)
 
 وتكدر ترسل ملف PDF أو DOCX أو TXT وراح ألخصه، أو صورة صفحة كتاب وراح أقراها."""
 
@@ -184,6 +184,65 @@ def stats_text() -> str:
         f"• الجدد آخر 24 ساعة: {new}\n"
         f"• إجمالي الرسائل: {msgs}"
     )
+
+
+def users_text() -> str:
+    conn = _db()
+    try:
+        rows = conn.execute(
+            "SELECT user_id, username, msgs, last_seen FROM users ORDER BY last_seen DESC LIMIT 50"
+        ).fetchall()
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    finally:
+        conn.close()
+    if not rows:
+        return "ما أكو مستخدمين بعد."
+    lines = [f"👥 المستخدمون: {total} (آخر 50 نشاط)"]
+    for i, (uid, uname, msgs, last) in enumerate(rows, 1):
+        name = ("@" + uname) if uname else str(uid)
+        when = time.strftime("%m-%d %H:%M", time.localtime(last))
+        lines.append(f"{i}. {name} — {msgs} رسالة — آخر نشاط {when}")
+    lines.append("لعرض محادثة أحدهم: /chat الرقم اللي بالقائمة أو /chat رقم حسابه")
+    return "\n".join(lines)
+
+
+def chat_log_text(arg: str) -> str:
+    arg = (arg or "").lstrip("@").strip()
+    if not arg:
+        return "اكتب: /chat الرقم اللي بالقائمة أو /chat رقم حساب المستخدم"
+    conn = _db()
+    try:
+        row = None
+        if arg.isdigit():
+            n = int(arg)
+            row = conn.execute("SELECT user_id FROM users WHERE user_id = ?", (n,)).fetchone()
+            if row is None:
+                rows = conn.execute(
+                    "SELECT user_id FROM users ORDER BY last_seen DESC LIMIT 50"
+                ).fetchall()
+                if 1 <= n <= len(rows):
+                    row = rows[n - 1]
+        else:
+            row = conn.execute(
+                "SELECT user_id FROM users WHERE username = ?", (arg,)
+            ).fetchone()
+        if row is None:
+            return "ما لكيت هذا المستخدم — جرب /users وشوف الأرقام."
+        uid = row[0]
+        hist = conn.execute(
+            "SELECT role, text, ts FROM history WHERE chat_id = ? ORDER BY ts DESC, rowid DESC LIMIT 20",
+            (uid,),
+        ).fetchall()
+    finally:
+        conn.close()
+    if not hist:
+        return "ما أكو محادثة محفوظة لهذا المستخدم."
+    hist.reverse()
+    out = []
+    for role, text, ts in hist:
+        who = "👤" if role == "user" else "🤖"
+        out.append(f"{who}: {text[:600]}")
+    return ("\n\n".join(out))[:3900]
 
 
 def is_admin(update: Update) -> bool:
@@ -403,6 +462,20 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("هذا الأمر للمالك فقط.")
         return
     await update.message.reply_text(stats_text())
+
+
+async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        await update.message.reply_text("هذا الأمر للمالك فقط.")
+        return
+    await update.message.reply_text(users_text()[:3900])
+
+
+async def cmd_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        await update.message.reply_text("هذا الأمر للمالك فقط.")
+        return
+    await update.message.reply_text(chat_log_text(" ".join(context.args)))
 
 
 async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -646,6 +719,8 @@ def main() -> None:
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("users", cmd_users))
+    app.add_handler(CommandHandler("chat", cmd_chat))
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("sum", cmd_sum))
     app.add_handler(CommandHandler("file", cmd_file))
