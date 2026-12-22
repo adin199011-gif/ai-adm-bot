@@ -1860,6 +1860,238 @@ FLASHCARDS_FROM_FILE = (
 )
 
 
+RICH_CACHE: dict[int, list] = {}
+
+
+def _docx_blocks(data: bytes) -> list:
+    from docx import Document
+    from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    doc = Document(io.BytesIO(data))
+    blocks: list = []
+    for child in doc.element.body.iterchildren():
+        if child.tag == qn("w:p"):
+            para = Paragraph(child, doc)
+            text = para.text.strip()
+            sizes = [r.font.size.pt for r in para.runs if r.font.size and r.text.strip()]
+            bold = any(r.bold for r in para.runs if r.text.strip())
+            sz = max(sizes) if sizes else 0
+            imgs = []
+            for blip in child.findall(".//" + qn("a:blip")):
+                rid = blip.get(qn("r:embed"))
+                if rid and rid in doc.part.related_parts:
+                    imgs.append(doc.part.related_parts[rid].blob)
+            if text:
+                if bold and sz >= 20:
+                    blocks.append(("h1", text))
+                elif bold and sz >= 13:
+                    blocks.append(("h2", text))
+                elif bold and len(text) <= 70:
+                    blocks.append(("h3", text))
+                else:
+                    blocks.append(("p", text))
+            for blob in imgs:
+                blocks.append(("img", blob))
+        elif child.tag == qn("w:tbl"):
+            tbl = Table(child, doc)
+            rows = [[c.text.strip() for c in r.cells] for r in tbl.rows]
+            rows = [r for r in rows if any(r)]
+            if rows:
+                blocks.append(("table", rows))
+    return blocks
+
+
+def _pdf_blocks(data: bytes) -> list:
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(data))
+    blocks: list = []
+    for page in reader.pages:
+        text = (page.extract_text() or "").strip()
+        for line in text.splitlines():
+            line = line.strip()
+            if line:
+                blocks.append(("p", line))
+        try:
+            for im in page.images:
+                blocks.append(("img", im.data))
+        except Exception:
+            pass
+    return blocks
+
+
+def extract_doc_blocks(filename: str, data: bytes) -> list:
+    name = (filename or "").lower()
+    try:
+        if name.endswith(".docx"):
+            blocks = _docx_blocks(data)
+        elif name.endswith(".pdf") or data[:4] == b"%PDF":
+            blocks = _pdf_blocks(data)
+        else:
+            blocks = [("p", l.strip()) for l in data.decode("utf-8", errors="ignore").splitlines() if l.strip()]
+    except Exception:
+        log.warning("rich blocks failed", exc_info=True)
+        return []
+    total_img = sum(len(b[1]) for b in blocks if b[0] == "img")
+    if total_img > 15 * 1024 * 1024:
+        blocks = [b for b in blocks if b[0] != "img"]
+    return blocks
+
+
+def build_rich_docx(blocks: list) -> str:
+    from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Cm, Pt, RGBColor
+
+    doc = Document()
+    try:
+        doc.styles["Normal"].font.name = "Arial"
+        doc.styles["Normal"].font.size = Pt(11.5)
+    except Exception:
+        pass
+    sec = doc.sections[0]
+    sec.left_margin = Cm(1.9)
+    sec.right_margin = Cm(1.9)
+    sec.top_margin = Cm(1.7)
+    sec.bottom_margin = Cm(1.7)
+    for kind, val in blocks:
+        if kind in ("h1", "h2", "h3"):
+            level = {"h1": 1, "h2": 2, "h3": 3}[kind]
+            doc.add_heading(str(val), level=level)
+            para = doc.paragraphs[-1]
+            rgb = DOCX_HEADING_COLORS.get(level)
+            if rgb:
+                for run in para.runs:
+                    run.font.color.rgb = RGBColor(*rgb)
+        elif kind == "p":
+            para = doc.add_paragraph(str(val))
+            para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        elif kind == "img":
+            fd, tmp = tempfile.mkstemp(suffix=".png")
+            os.close(fd)
+            try:
+                with open(tmp, "wb") as fh:
+                    fh.write(val)
+                doc.add_picture(tmp, width=Cm(15.5))
+                doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+            except Exception:
+                pass
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        elif kind == "table":
+            rows = val
+            ncol = max(len(r) for r in rows)
+            table = doc.add_table(rows=0, cols=ncol)
+            try:
+                table.style = "Light Grid Accent 1"
+            except Exception:
+                pass
+            for ri, row in enumerate(rows):
+                cs = table.add_row().cells
+                for ci in range(ncol):
+                    cs[ci].text = row[ci] if ci < len(row) else ""
+                    if ri == 0:
+                        for para in cs[ci].paragraphs:
+                            for run in para.runs:
+                                run.bold = True
+    fd, path = tempfile.mkstemp(suffix=".docx")
+    os.close(fd)
+    doc.save(path)
+    return path
+
+
+async def build_rich_pdf(blocks: list) -> str:
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import cm
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.platypus import Image as RLImage
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    ok = await _ensure_pdf_font()
+    if ok:
+        pdfmetrics.registerFont(TTFont("Amiri", PDF_FONT_PATH))
+
+    def shape(s: str) -> str:
+        try:
+            import arabic_reshaper
+            from bidi.algorithm import get_display
+
+            return get_display(arabic_reshaper.reshape(s))
+        except Exception:
+            return s
+
+    def esc(s: str) -> str:
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    font = "Amiri" if ok else "Helvetica"
+    styles = getSampleStyleSheet()
+    st = {
+        "h1": ParagraphStyle("h1", parent=styles["Heading1"], fontName=font, alignment=2,
+                             fontSize=18, leading=26, textColor=colors.HexColor("#17365D")),
+        "h2": ParagraphStyle("h2", parent=styles["Heading2"], fontName=font, alignment=2,
+                             fontSize=14.5, leading=22, textColor=colors.HexColor("#0F6B78")),
+        "h3": ParagraphStyle("h3", parent=styles["Heading3"], fontName=font, alignment=2,
+                             fontSize=12.5, leading=19, textColor=colors.HexColor("#5B3A8E")),
+        "p": ParagraphStyle("p", parent=styles["BodyText"], fontName=font, alignment=2,
+                            fontSize=11.5, leading=19),
+    }
+    cell = ParagraphStyle("c", parent=styles["BodyText"], fontName=font, alignment=1,
+                          fontSize=10, leading=15)
+    cell_head = ParagraphStyle("ch", parent=cell, textColor=colors.HexColor("#FFFFFF"))
+    story = []
+    for kind, val in blocks:
+        if kind in ("h1", "h2", "h3", "p"):
+            story.append(Paragraph(shape(esc(str(val))) if ok else str(val), st[kind]))
+            story.append(Spacer(1, 3 if kind == "p" else 6))
+        elif kind == "img":
+            try:
+                reader = ImageReader(io.BytesIO(val))
+                iw, ih = reader.getSize()
+                w = 16 * cm
+                h = w * ih / iw if iw else 9 * cm
+                if h > 20 * cm:
+                    h = 20 * cm
+                    w = h * iw / ih
+                story.append(RLImage(ImageReader(io.BytesIO(val)), width=w, height=h))
+                story.append(Spacer(1, 8))
+            except Exception:
+                pass
+        elif kind == "table":
+            rows = val
+            ncol = max(len(r) for r in rows)
+            data = []
+            for ri, r in enumerate(rows):
+                data.append([
+                    Paragraph(shape(esc(r[c])) if c < len(r) and r[c] else "",
+                              cell_head if ri == 0 else cell)
+                    for c in range(ncol)
+                ])
+            tbl = Table(data, repeatRows=1)
+            tbl.setStyle(TableStyle([
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#9AA7B4")),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ]))
+            story.append(tbl)
+            story.append(Spacer(1, 8))
+    fd, path = tempfile.mkstemp(suffix=".pdf")
+    os.close(fd)
+    doc = SimpleDocTemplate(path, pagesize=A4, rightMargin=1.9 * cm, leftMargin=1.9 * cm,
+                            topMargin=1.7 * cm, bottomMargin=1.7 * cm)
+    doc.build(story or [Spacer(1, 10)])
+    return path
+
 
 def doc_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -1883,6 +2115,10 @@ def doc_menu_kb() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton("🃏 بطاقات Word", callback_data="d:fcw"),
                 InlineKeyboardButton("🃏 بطاقات PDF", callback_data="d:fcpdf"),
+            ],
+            [
+                InlineKeyboardButton("🖼 نسخة منسقة Word", callback_data="d:richw"),
+                InlineKeyboardButton("🖼 نسخة منسقة PDF", callback_data="d:richpdf"),
             ],
             [
                 InlineKeyboardButton("🌐 العربية", callback_data="d:lang_ar"),
@@ -1960,6 +2196,30 @@ async def run_doc_action(msg, action: str) -> None:
         return
     lang = DOC_LANG.get(chat_id, "ar")
     lang_str = LANG_STR.get(lang, LANG_STR["ar"])
+    if action in ("richw", "richpdf"):
+        blocks = RICH_CACHE.get(chat_id)
+        if not blocks:
+            await msg.reply_text("الملف صار قديم — دزه مرة ثانية وأختارلك.")
+            return
+        await _set_menu_text(msg, "⏳ أجهز النسخة المنسقة بالصور والجداول...")
+        try:
+            if action == "richpdf":
+                path = await build_rich_pdf(blocks)
+                fname, cap = "AI_ADM_Rich.pdf", "النسخة المنسقة PDF جاهزة 🖼"
+            else:
+                path = build_rich_docx(blocks)
+                fname, cap = "AI_ADM_Rich.docx", "النسخة المنسقة Word جاهزة 🖼"
+            try:
+                with open(path, "rb") as fh:
+                    await msg.reply_document(document=fh, filename=fname, caption=cap)
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        except Exception as e:
+            await msg.reply_text(f"ما كدرت أسوي النسخة المنسقة: {e}")
+        return
     if action in ("fcw", "fcpdf"):
         await _set_menu_text(msg, f"⏳ اشتغل على البطاقات ({LANG_NAMES.get(lang, 'العربية')})...")
         try:
@@ -2054,6 +2314,12 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     DOC_CACHE[msg.chat_id] = clipped
     if len(DOC_CACHE) > 50:
         DOC_CACHE.pop(next(iter(DOC_CACHE)))
+    try:
+        RICH_CACHE[msg.chat_id] = extract_doc_blocks(doc.file_name or "", data)
+        if len(RICH_CACHE) > 20:
+            RICH_CACHE.pop(next(iter(RICH_CACHE)))
+    except Exception:
+        log.warning("rich cache failed", exc_info=True)
     cap = (msg.caption or "").strip().lower()
     action = None
     if "pdf" in cap:
