@@ -38,6 +38,7 @@ import base64
 import io
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -99,8 +100,15 @@ SYSTEM_CHAT = (
     "أنت AI ADM، مساعد دراسي شخصي على تلغرام. أجب بلغة المستخدم (افتراضياً العربية) "
     "بأسلوب واضح ومفيد ومبسط، ورتّب الشرح خطوة بخطوة عند الحاجة. ساعد في الدراسة: "
     "شرح مفاهيم، تلخيص، أسئلة مراجعة، خطط مراجعة، وأفكار تنظيم. اختصر إذا كان السؤال قصيراً "
-    "ولا تكتب عناوين كثيرة."
+    "ولا تكتب عناوين كثيرة. اكتب بالعربية فقط دون خلط أحرف إنجليزية داخل الكلمات العربية."
 )
+
+_AR = "\u0600-\u06FF"
+_LATIN_IN_AR = re.compile(rf"(?<=[{_AR}])[A-Za-z](?=[{_AR}])")
+
+
+def fix_arabic_letters(text: str) -> str:
+    return _LATIN_IN_AR.sub("", text)
 
 HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 
@@ -594,7 +602,7 @@ async def gemini_generate(
         if data.get("candidates"):
             reason = data["candidates"][0].get("finishReason", "")
         raise GeminiError(f"ما وصلني رد من الموديل. {reason}".strip())
-    return text
+    return fix_arabic_letters(text)
 
 
 VISION_REFUSAL_HINTS = (
