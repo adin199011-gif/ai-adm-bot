@@ -1647,6 +1647,8 @@ LANG_STR = {
     ),
 }
 
+LANG_NAMES = {"ar": "العربية", "en": "English", "both": "عربي + English"}
+
 NOTES_FROM_FILE = (
     "اعمل من محتوى الملف التالي ملخصاً/ملاحظات مفصلة ومنظمة {lang} تغطي كل أفكار الملف وفقره، "
     "بعناوين قصيرة تبدأ بـ # ونقاط تبدأ بـ -, وبدون أي تنسيق ماركداون (بدون **)، "
@@ -1659,17 +1661,27 @@ MCQ_FROM_FILE = (
     "اتبع هذا الشكل بالضبط:\n"
     "# امتحان MCQ\n"
     "1. نص السؤال\n"
-    "أ) الخيار الأول\n"
-    "ب) الخيار الثاني\n"
-    "ج) الخيار الثالث\n"
-    "د) الخيار الرابع\n"
+    "A) الخيار الأول\n"
+    "B) الخيار الثاني\n"
+    "C) الخيار الثالث\n"
+    "D) الخيار الرابع\n"
+    "(سطر فارغ)\n"
     "2. نص السؤال الثاني\n"
-    "أ) ...\n"
+    "A) ...\n"
+    "...\n"
+    "وبعد كل الأسئلة:\n"
     "# نموذج الأجوبة\n"
-    "1. ب\n"
-    "2. أ\n"
-    "قواعد مهمة: كل خيار في سطر مستقل، لا تكتب أي ** أو *، لا تكتب حديثاً عن الملفات "
-    "أو تعليمات نسخ ولصق، ولا تعد نص السؤال في الأجوبة. محتوى الملف:\n\n"
+    "1. B\n"
+    "2. A\n"
+    "قواعد مهمة:\n"
+    "- إذا كان السؤال بالإنجليزية فاكتب خياراته بالحروف اللاتينية A) B) C) D)، "
+    "وإذا كان السؤال بالعربية فاكتب خياراته أ) ب) ج) د).\n"
+    "- في وضع الترجمة (إنجليزي ثم عربي): ترجم نص السؤال والخيارات وأضف السطر العربي "
+    "تحت كل سطر إنجليزي، أما نموذج الأجوبة فاكتب فيه الحرف الصحيح فقط (مثل 1. B) بدون ترجمة.\n"
+    "- اترك سطراً فارغاً واحداً بين كل سؤال والذي يليه حتى يكون التنسيق مرتباً.\n"
+    "- كل خيار في سطر مستقل، لا تكتب أي ** أو *، لا تكتب حديثاً عن الملفات "
+    "أو تعليمات نسخ ولصق، ولا تعد نص السؤال في الأجوبة.\n"
+    "محتوى الملف:\n\n"
 )
 
 
@@ -1739,16 +1751,25 @@ DOC_ACTIONS = {
 }
 
 
+async def _set_menu_text(msg, text: str, kb=None) -> None:
+    try:
+        await msg.edit_text(text, reply_markup=kb)
+    except Exception:
+        if kb is not None:
+            await msg.reply_text(text, reply_markup=kb)
+
+
 async def run_doc_action(msg, action: str) -> None:
     chat_id = msg.chat_id
     if action.startswith("lang_"):
         lang = action[5:]
         if lang in LANG_STR:
             DOC_LANG[chat_id] = lang
-            names = {"ar": "العربية فقط", "en": "English only", "both": "عربي + English"}
-            await msg.reply_text(
-                f"اللغة صارت: {names[lang]} ✅\nاختر شنو تريد أسوي بالملف:",
-                reply_markup=doc_menu_kb(),
+            await _set_menu_text(
+                msg,
+                f"وصلني ملفك ✅ اللغة الحالية: {LANG_NAMES[lang]}\n"
+                "شنو تريد أسوي بيه؟ اختار من الأزرار:",
+                doc_menu_kb(),
             )
         return
     text = DOC_CACHE.get(chat_id, "")
@@ -1758,7 +1779,7 @@ async def run_doc_action(msg, action: str) -> None:
     lang = DOC_LANG.get(chat_id, "ar")
     lang_str = LANG_STR.get(lang, LANG_STR["ar"])
     notes_fmt, mcq_fmt = DOC_ACTIONS.get(action, (None, None))
-    await msg.reply_text("اشتغل عليه، ثواني...")
+    await _set_menu_text(msg, f"⏳ اشتغل عليه ({LANG_NAMES.get(lang, 'العربية')})...")
     if notes_fmt:
         try:
             notes = await gemini_generate(
@@ -1847,9 +1868,9 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await run_doc_action(msg, action)
         return
     await msg.reply_text(
-        "وصلني ملفك ✅ شنو تريد أسوي بيه؟ اختار من الأزرار:\n"
-        "أو اكتب تحت الملف: PDF أو MCQ أو ملخص\n"
-        "وتكدر تختار اللغة: عربي أو English أو الاثنين 🌐\n"
+        f"وصلني ملفك ✅ اللغة الحالية: {LANG_NAMES.get(DOC_LANG.get(msg.chat_id, 'ar'), 'العربية')}\n"
+        "شنو تريد أسوي بيه؟ اختار من الأزرار:\n"
+        "(اللغة تتغير من الأزرار تحت — والاختيار هنا يعدّل نفس هالرسالة ولا يدز رسائل جديدة)\n"
         "وباقي أوامرك شغالة: /sum /pdf /exam /file /quiz",
         reply_markup=doc_menu_kb(),
     )
