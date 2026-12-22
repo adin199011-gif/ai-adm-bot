@@ -85,6 +85,7 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • /file: مثل /file ملخص قانون العقوبات — يطلعلك ملف Word جاهز
 • /img: مثل /img رسمة خلية نبات — يولد صورة
 • /id: يعرض رقم حسابك
+• /stats: إحصائيات الاستخدام (للمالك)
 
 وتكدر ترسل ملف PDF أو DOCX أو TXT وراح ألخصه، أو صورة صفحة كتاب وراح أقراها."""
 
@@ -135,6 +136,73 @@ def clear_history(chat_id: int) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def touch_user(update: Update) -> None:
+    user = update.effective_user
+    if user is None:
+        return
+    conn = _db()
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS users ("
+            "user_id INTEGER PRIMARY KEY, username TEXT, first_seen REAL, last_seen REAL, msgs INTEGER NOT NULL DEFAULT 0)"
+        )
+        now = time.time()
+        conn.execute(
+            "INSERT INTO users (user_id, username, first_seen, last_seen, msgs) VALUES (?, ?, ?, ?, 1) "
+            "ON CONFLICT(user_id) DO UPDATE SET username = excluded.username, last_seen = excluded.last_seen, msgs = msgs + 1",
+            (user.id, user.username or user.full_name or "", now, now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def stats_text() -> str:
+    conn = _db()
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS users ("
+            "user_id INTEGER PRIMARY KEY, username TEXT, first_seen REAL, last_seen REAL, msgs INTEGER NOT NULL DEFAULT 0)"
+        )
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        msgs = conn.execute("SELECT COALESCE(SUM(msgs), 0) FROM users").fetchone()[0]
+        day_ago = time.time() - 86400
+        active = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE last_seen >= ?", (day_ago,)
+        ).fetchone()[0]
+        new = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE first_seen >= ?", (day_ago,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    return (
+        f"📊 إحصائيات AI ADM\n"
+        f"• المستخدمون: {total}\n"
+        f"• النشطون آخر 24 ساعة: {active}\n"
+        f"• الجدد آخر 24 ساعة: {new}\n"
+        f"• إجمالي الرسائل: {msgs}"
+    )
+
+
+def is_admin(update: Update) -> bool:
+    if update.effective_user is None:
+        return False
+    if ALLOWED_USER_IDS:
+        return update.effective_user.id in ALLOWED_USER_IDS
+    conn = _db()
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS users ("
+            "user_id INTEGER PRIMARY KEY, username TEXT, first_seen REAL, last_seen REAL, msgs INTEGER NOT NULL DEFAULT 0)"
+        )
+        row = conn.execute(
+            "SELECT user_id FROM users ORDER BY first_seen ASC LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.close()
+    return bool(row and row[0] == update.effective_user.id)
 
 
 # --------------------------------------------------------------------------
@@ -315,12 +383,14 @@ async def typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
+    touch_user(update)
     await update.message.reply_text(HELP_TEXT)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
+    touch_user(update)
     await update.message.reply_text(HELP_TEXT)
 
 
@@ -328,9 +398,17 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(str(update.effective_user.id))
 
 
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        await update.message.reply_text("هذا الأمر للمالك فقط.")
+        return
+    await update.message.reply_text(stats_text())
+
+
 async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
+    touch_user(update)
     clear_history(update.effective_chat.id)
     await update.message.reply_text("تمام، بدينا محادثة جديدة ✅")
 
@@ -338,6 +416,7 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_sum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
+    touch_user(update)
     msg = update.message
     chat_id = msg.chat_id
     text = " ".join(context.args).strip()
@@ -372,6 +451,7 @@ async def cmd_sum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
+    touch_user(update)
     msg = update.message
     topic = " ".join(context.args).strip()
     if not topic and msg.reply_to_message and msg.reply_to_message.text:
@@ -418,6 +498,7 @@ async def cmd_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_img(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
+    touch_user(update)
     msg = update.message
     prompt = " ".join(context.args).strip()
     if not prompt:
@@ -434,6 +515,7 @@ async def cmd_img(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
+    touch_user(update)
     msg = update.message
     text = (msg.text or "").strip()
     if not text:
@@ -452,6 +534,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
+    touch_user(update)
     msg = update.message
     caption = (msg.caption or "").strip()
     await typing(context, msg.chat_id)
@@ -479,6 +562,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
+    touch_user(update)
     msg = update.message
     doc = msg.document
     if doc is None:
@@ -561,6 +645,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("sum", cmd_sum))
     app.add_handler(CommandHandler("file", cmd_file))
