@@ -524,17 +524,21 @@ async def gemini_image(prompt: str) -> bytes:
 
 
 async def pollinations_image(prompt: str) -> bytes:
-    url = POLLINATIONS_URL.format(prompt=urllib.parse.quote(prompt))
-    sep = "&" if "?" in url else "?"
-    url = f"{url}{sep}width=1024&height=1024&nologo=true"
-    async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
-        r = await client.get(url)
-    if r.status_code != 200 or not r.content:
-        raise GeminiError(f"خدمة الصور ردّت ({r.status_code}). جرّب بعد شوية.")
-    ctype = r.headers.get("content-type", "")
-    if "image" not in ctype:
-        raise GeminiError("خدمة الصور ما رجّعت صورة. جرّب بعد شوية.")
-    return r.content
+    base = POLLINATIONS_URL.format(prompt=urllib.parse.quote(prompt))
+    sep = "&" if "?" in base else "?"
+    last_status = None
+    for attempt in range(3):
+        url = f"{base}{sep}width=1024&height=1024&nologo=true&seed={int(time.time()) + attempt}"
+        async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
+            r = await client.get(url)
+        last_status = r.status_code
+        if r.status_code == 200 and r.content and "image" in r.headers.get("content-type", ""):
+            return r.content
+        if attempt < 2:
+            await asyncio.sleep(3)
+    if last_status != 200:
+        raise GeminiError(f"خدمة الصور ردّت ({last_status}). جرّب بعد شوية.")
+    raise GeminiError("خدمة الصور ما رجّعت صورة. جرّب بعد شوية.")
 
 
 async def hf_image(prompt: str) -> bytes:
