@@ -848,6 +848,33 @@ def clean_markdown(line: str) -> str:
     return line.rstrip()
 
 
+def clean_answer_key(text: str) -> str:
+    """Keep answer-key lines short: '1. B' only, no translations."""
+    marker = "نموذج الأجوبة"
+    idx = text.find(marker)
+    if idx == -1:
+        return text
+    head = text[:idx]
+    lines = text[idx:].splitlines()
+    out = [lines[0]]
+    for ln in lines[1:]:
+        m = re.match(r"\s*(\d+)\s*[\.\)\-:]?\s*(.*)", ln)
+        if not m:
+            out.append(ln)
+            continue
+        rest = m.group(2)
+        letter = None
+        ml = re.search(r"(?<![A-Za-z])([ABCD])(?![A-Za-z])", rest)
+        if ml:
+            letter = ml.group(1)
+        else:
+            ma = re.search(r"([أ-د])(?![\u0600-\u06FF])", rest)
+            if ma:
+                letter = ma.group(1)
+        out.append(f"{m.group(1)}. {letter}" if letter else ln)
+    return head + "\n".join(out) + "\n"
+
+
 def strip_md(text: str) -> str:
     return "\n".join(clean_markdown(l) for l in (text or "").splitlines())
 
@@ -1415,6 +1442,7 @@ async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:
         await msg.reply_text(f"ما كدرت أعمل الامتحان: {e}")
         return
+    notes = clean_answer_key(notes)
     add_history(msg.chat_id, "user", "/exam " + topic[:200])
     add_history(msg.chat_id, "model", notes[:2000])
     path = build_docx(notes)
@@ -1810,13 +1838,27 @@ MCQ_FROM_FILE = (
     "قواعد مهمة:\n"
     "- إذا كان السؤال بالإنجليزية فاكتب خياراته بالحروف اللاتينية A) B) C) D)، "
     "وإذا كان السؤال بالعربية فاكتب خياراته أ) ب) ج) د).\n"
-    "- في وضع الترجمة (إنجليزي ثم عربي): ترجم نص السؤال والخيارات وأضف السطر العربي "
-    "تحت كل سطر إنجليزي، أما نموذج الأجوبة فاكتب فيه الحرف الصحيح فقط (مثل 1. B) بدون ترجمة.\n"
+    "- في وضع الترجمة (إنجليزي ثم عربي): ترجم نص السؤال والخيارات فقط، وأضف السطر العربي "
+    "تحت كل سطر إنجليزي. أما نموذج الأجوبة فلا يُترجم أبداً: سطر واحد لكل سؤال بالشكل "
+    "\"1. B\" فقط، بدون أي كلمة بعد الحرف ولا أي نص عربي.\n"
     "- اترك سطراً فارغاً واحداً بين كل سؤال والذي يليه حتى يكون التنسيق مرتباً.\n"
     "- كل خيار في سطر مستقل، لا تكتب أي ** أو *، لا تكتب حديثاً عن الملفات "
     "أو تعليمات نسخ ولصق، ولا تعد نص السؤال في الأجوبة.\n"
     "محتوى الملف:\n\n"
 )
+
+
+FLASHCARDS_FROM_FILE = (
+    "اعمل من محتوى الملف التالي 15 بطاقة مراجعة (سؤال وجواب) قصيرة وواضحة {lang} "
+    "تغطي أهم أفكار الملف وفقراته، بهذا الشكل:\n"
+    "# بطاقات مراجعة\n"
+    "1. س: ...\n"
+    "ج: ...\n"
+    "2. س: ...\n"
+    "ج: ...\n"
+    "وبدون أي ** أو * وبدون حديث عن الملفات. محتوى الملف:\n\n"
+)
+
 
 
 def doc_menu_kb() -> InlineKeyboardMarkup:
@@ -1837,6 +1879,10 @@ def doc_menu_kb() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton("📕+📄 ملخص PDF+Word", callback_data="d:nb"),
                 InlineKeyboardButton("💬 ملخص بالشات", callback_data="d:sum"),
+            ],
+            [
+                InlineKeyboardButton("🃏 بطاقات Word", callback_data="d:fcw"),
+                InlineKeyboardButton("🃏 بطاقات PDF", callback_data="d:fcpdf"),
             ],
             [
                 InlineKeyboardButton("🌐 العربية", callback_data="d:lang_ar"),
@@ -1888,7 +1934,9 @@ DOC_ACTIONS = {
 async def _set_menu_text(msg, text: str, kb=None) -> None:
     try:
         await msg.edit_text(text, reply_markup=kb)
-    except Exception:
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            return
         if kb is not None:
             await msg.reply_text(text, reply_markup=kb)
 
@@ -1912,6 +1960,24 @@ async def run_doc_action(msg, action: str) -> None:
         return
     lang = DOC_LANG.get(chat_id, "ar")
     lang_str = LANG_STR.get(lang, LANG_STR["ar"])
+    if action in ("fcw", "fcpdf"):
+        await _set_menu_text(msg, f"⏳ اشتغل على البطاقات ({LANG_NAMES.get(lang, 'العربية')})...")
+        try:
+            fc = await gemini_generate(
+                [{"role": "user", "parts": [{"text": FLASHCARDS_FROM_FILE.format(lang=lang_str) + text}]}],
+                max_tokens=4000,
+            )
+        except Exception as e:
+            await msg.reply_text(f"ما كدرت أسوي البطاقات: {e}")
+            return
+        try:
+            if action == "fcpdf":
+                await _send_pdf(msg, fc, "AI_ADM_Flashcards.pdf", "بطاقات المراجعة PDF جاهزة 🃏")
+            else:
+                await _send_docx(msg, fc, "AI_ADM_Flashcards.docx", "بطاقات المراجعة جاهزة 🃏")
+        except Exception as e:
+            await msg.reply_text(f"ما كدرت أسوي ملف البطاقات: {e}")
+        return
     notes_fmt, mcq_fmt = DOC_ACTIONS.get(action, (None, None))
     await _set_menu_text(msg, f"⏳ اشتغل عليه ({LANG_NAMES.get(lang, 'العربية')})...")
     if notes_fmt:
@@ -1942,6 +2008,7 @@ async def run_doc_action(msg, action: str) -> None:
                 [{"role": "user", "parts": [{"text": MCQ_FROM_FILE.format(lang=lang_str) + text}]}],
                 max_tokens=8000,
             )
+            qs = clean_answer_key(qs)
         except Exception as e:
             await msg.reply_text(f"ما كدرت أسوي الـ MCQ: {e}")
             qs = ""
