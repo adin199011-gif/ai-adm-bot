@@ -15,6 +15,9 @@ Environment variables:
   ALLOWED_USER_IDS     optional  comma-separated Telegram numeric user ids
   DB_PATH              optional  sqlite path, default: ai_adm.sqlite3
   PORT                 optional  if set, serves a tiny HTTP health check
+  WEBHOOK_URL          optional  public base URL; runs a webhook server on PORT
+                                 instead of polling (set automatically on Render)
+  WEBHOOK_SECRET       optional  secret token for the webhook
 """
 
 from __future__ import annotations
@@ -57,6 +60,10 @@ DB_PATH = os.environ.get("DB_PATH", str(Path(__file__).with_name("ai_adm.sqlite3
 ALLOWED_USER_IDS = {
     int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x
 }
+WEBHOOK_URL = (
+    os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or ""
+).strip()
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "20"))
 MAX_FILE_MB = 20
 MAX_TEXT_CHARS = 40000
@@ -541,7 +548,8 @@ async def _health_server() -> None:
 
 
 async def _post_init(application: Application) -> None:
-    await _health_server()
+    if not WEBHOOK_URL:
+        await _health_server()
 
 
 def main() -> None:
@@ -560,8 +568,21 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
-    log.info("AI ADM starting (model: %s)", GEMINI_MODEL)
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    if WEBHOOK_URL:
+        port = int(os.environ.get("PORT") or 10000)
+        url = WEBHOOK_URL.rstrip("/") + "/telegram"
+        log.info("AI ADM starting (webhook: %s)", url)
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=port,
+            url_path="telegram",
+            webhook_url=url,
+            secret_token=WEBHOOK_SECRET or None,
+            allowed_updates=Update.ALL_TYPES,
+        )
+    else:
+        log.info("AI ADM starting (polling, model: %s)", GEMINI_MODEL)
+        app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
