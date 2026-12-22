@@ -134,6 +134,7 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 
 وتكدر ترسل ملف PDF أو DOCX أو TXT وراح ألخصه، أو صورة صفحة كتاب وراح أقراها.
 وتكدر تكتب سؤالك مع الملف (بالوصف تحت الملف) وأجاوبك من محتواه.
+إذا كتبت PDF تحت الملف يطلعلك ملخص الملف نفسه كملف PDF.
 
 • /plan المواد وتواريخ الامتحانات: خطة مراجعة
 • /flashcards موضوع: بطاقات مراجعة سؤال وجواب
@@ -1148,6 +1149,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
         return
     msg = update.message
+    voice = msg.voice或 = None
     voice = msg.voice or msg.audio
     if voice is None:
         return
@@ -1617,7 +1619,17 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     clipped = text[:MAX_TEXT_CHARS]
     caption = (msg.caption or "").strip()
-    instruction = caption or "لخّص محتوى الملف التالي بلغة المستخدم، بنقاط قصيرة مع الأفكار الرئيسية."
+    want_pdf = "pdf" in caption.lower()
+    instruction = caption or (
+        "لخّص محتوى الملف التالي بلغة المستخدم، بنقاط قصيرة مع الأفكار الرئيسية، "
+        "وابقَ على محتوى الملف نفسه ولا تتحدث عن أي موضوع سابق."
+    )
+    if want_pdf:
+        instruction = (
+            "اعمل من محتوى الملف التالي ملاحظات/ملخصاً مفصلاً ومنظماً بلغة المستخدم، "
+            "بعناوين قصيرة تبدأ بـ # ونقاط تبدأ بـ -, وبدون أي تنسيق ماركداون (بدون **)، "
+            "وبدون أي حديث عن PDF أو الملفات أو تعليمات نسخ ولصق. عن محتوى الملف نفسه:"
+        )
     try:
         answer = await gemini_generate(
             get_history(msg.chat_id)
@@ -1631,13 +1643,27 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     ],
                 }
             ],
-            max_tokens=2048,
+            max_tokens=4096,
         )
     except Exception as e:
         await msg.reply_text(f"ما كدرت ألخص الملف: {e}")
         return
     add_history(msg.chat_id, "user", caption or "[ملف]")
     add_history(msg.chat_id, "model", answer[:2000])
+    if want_pdf:
+        try:
+            path = await build_pdf(answer)
+            with open(path, "rb") as fh:
+                await msg.reply_document(
+                    document=fh, filename="AI_ADM_Notes.pdf", caption="ملخص الملف PDF جاهز 📄"
+                )
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return
+        except Exception as e:
+            log.warning("file pdf export failed: %s", e)
     await msg.reply_text(answer)
 
 
