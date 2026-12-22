@@ -1149,7 +1149,6 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
         return
     msg = update.message
-    voice = msg.voice或 = None
     voice = msg.voice or msg.audio
     if voice is None:
         return
