@@ -1329,8 +1329,9 @@ async def cmd_sum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     "role": "user",
                     "parts": [
                         {
-                            "text": "لخّص النص التالي بلغة المستخدم، بنقاط قصيرة وواضحة، "
-                            "مع الأفكار الرئيسية:\n\n" + clipped
+                            "text": "لخّص ما يلي بلغة المستخدم، بنقاط قصيرة وواضحة، "
+                            "مع الأفكار الرئيسية (إذا كان المطلوب موضوعاً فاكتب تلخيصاً عنه):\n\n"
+                            + clipped
                         }
                     ],
                 }
@@ -1505,6 +1506,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ):
         context.args = text.split()
         await cmd_pdf(update, context)
+        return
+    if (
+        len(text) < 300
+        and not is_image_request(text)
+        and any(k in text for k in ("ملخص", "لخص", "تلخيص"))
+    ):
+        context.args = text.split()
+        await cmd_sum(update, context)
         return
     await typing(context, msg.chat_id)
     if is_image_request(text):
