@@ -616,7 +616,7 @@ async def gemini_generate(
         if data.get("candidates"):
             reason = data["candidates"][0].get("finishReason", "")
         raise GeminiError(f"ما وصلني رد من الموديل. {reason}".strip())
-    return fix_arabic_letters(text)
+    return fix_arabic_letters(strip_md(text))
 
 
 VISION_REFUSAL_HINTS = (
@@ -841,6 +841,10 @@ def clean_markdown(line: str) -> str:
     line = re.sub(r"^\s*[*\-]\s+", "• ", line)
     line = re.sub(r"^\s*#+\s*", lambda m: m.group(0).strip() + " ", line)
     return line.rstrip()
+
+
+def strip_md(text: str) -> str:
+    return "\n".join(clean_markdown(l) for l in (text or "").splitlines())
 
 
 def build_docx(notes: str) -> str:
@@ -1532,6 +1536,20 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
         return
     low = text.lower()
+    if (
+        ("امتحان" in text or "اختبار" in text)
+        and any(k in low for k in ("اختيار من متعدد", "اختيار من المتعدد", "mcq"))
+        and not is_image_request(text)
+    ):
+        topic = re.sub(
+            r"(سويلي|سولي|سوي|اعملي|اعمل|اريد|أريد|عطني|اعطني|امتحان|اختبار|"
+            r"اختيار من المتعدد|اختيار من متعدد|mcq|عن|في|لي|بموضوع)",
+            " ", text,
+        )
+        topic = re.sub(r"\s+", " ", topic).strip() or text
+        context.args = topic.split()
+        await cmd_exam(update, context)
+        return
     if "pdf" in low and any(
         k in text
         for k in ("ملخص", "ملف", "سوي", "سويلي", "اعمل", "اعملي", "اريد", "أريد", "طلع", "حول")
