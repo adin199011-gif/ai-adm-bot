@@ -132,7 +132,8 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • أرسل رسالة صوتية وراح أفهمها وأرد عليك
 • /stats و /users و /chat: إحصائيات ومستخدمين ومحادثات (للمالك)
 
-أرسل ملف PDF أو DOCX أو TXT وراح أسألك: تريد ملخص أو MCQs أو الاثنين — PDF أو Word ✅
+أرسل ملف PDF أو DOCX أو TXT وراح أسألك: تريد ملخص أو MCQs أو الاثنين — PDF أو Word،
+وتختار اللغة: عربي أو English أو الاثنين ✅
 وكذلك صورة صفحة كتاب راح أقراها.
 
 • /plan المواد وتواريخ الامتحانات: خطة مراجعة
@@ -1634,15 +1635,25 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 DOC_CACHE: dict[int, str] = {}
+DOC_LANG: dict[int, str] = {}
+
+LANG_STR = {
+    "ar": "باللغة العربية",
+    "en": "باللغة الإنجليزية فقط English",
+    "both": (
+        "باللغة العربية أولاً، ثم بعدها نفس المحتوى كاملاً مترجماً بالإنجليزية "
+        "تحت عنوان # English Version"
+    ),
+}
 
 NOTES_FROM_FILE = (
-    "اعمل من محتوى الملف التالي ملخصاً/ملاحظات مفصلة ومنظمة بلغة المستخدم تغطي كل أفكار الملف وفقره، "
+    "اعمل من محتوى الملف التالي ملخصاً/ملاحظات مفصلة ومنظمة {lang} تغطي كل أفكار الملف وفقره، "
     "بعناوين قصيرة تبدأ بـ # ونقاط تبدأ بـ -, وبدون أي تنسيق ماركداون (بدون **)، "
     "وبدون أي حديث عن الملفات أو نسخ ولصق. محتوى الملف:\n\n"
 )
 
 MCQ_FROM_FILE = (
-    "اعمل من محتوى الملف التالي امتحان اختيار من متعدد (MCQ) شامل، بلغة المستخدم. "
+    "اعمل من محتوى الملف التالي امتحان اختيار من متعدد (MCQ) شامل {lang}. "
     "وزّع الأسئلة على كل أقسام الملف وغطّ كل الأفكار المهمة، واجعل عددها بين 25 و40 سؤالاً. "
     "اتبع هذا الشكل بالضبط:\n"
     "# امتحان MCQ\n"
@@ -1679,6 +1690,11 @@ def doc_menu_kb() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton("📕+📄 ملخص PDF+Word", callback_data="d:nb"),
                 InlineKeyboardButton("💬 ملخص بالشات", callback_data="d:sum"),
+            ],
+            [
+                InlineKeyboardButton("🌐 العربية", callback_data="d:lang_ar"),
+                InlineKeyboardButton("🌐 English", callback_data="d:lang_en"),
+                InlineKeyboardButton("🌐 عربي+English", callback_data="d:lang_both"),
             ],
         ]
     )
@@ -1724,16 +1740,28 @@ DOC_ACTIONS = {
 
 async def run_doc_action(msg, action: str) -> None:
     chat_id = msg.chat_id
+    if action.startswith("lang_"):
+        lang = action[5:]
+        if lang in LANG_STR:
+            DOC_LANG[chat_id] = lang
+            names = {"ar": "العربية فقط", "en": "English only", "both": "عربي + English"}
+            await msg.reply_text(
+                f"اللغة صارت: {names[lang]} ✅\nاختر شنو تريد أسوي بالملف:",
+                reply_markup=doc_menu_kb(),
+            )
+        return
     text = DOC_CACHE.get(chat_id, "")
     if not text:
         await msg.reply_text("الملف صار قديم — دزه مرة ثانية وأختارلك.")
         return
+    lang = DOC_LANG.get(chat_id, "ar")
+    lang_str = LANG_STR.get(lang, LANG_STR["ar"])
     notes_fmt, mcq_fmt = DOC_ACTIONS.get(action, (None, None))
     await msg.reply_text("اشتغل عليه، ثواني...")
     if notes_fmt:
         try:
             notes = await gemini_generate(
-                [{"role": "user", "parts": [{"text": NOTES_FROM_FILE + text}]}],
+                [{"role": "user", "parts": [{"text": NOTES_FROM_FILE.format(lang=lang_str) + text}]}],
                 max_tokens=6000,
             )
         except Exception as e:
@@ -1755,7 +1783,7 @@ async def run_doc_action(msg, action: str) -> None:
     if mcq_fmt:
         try:
             qs = await gemini_generate(
-                [{"role": "user", "parts": [{"text": MCQ_FROM_FILE + text}]}],
+                [{"role": "user", "parts": [{"text": MCQ_FROM_FILE.format(lang=lang_str) + text}]}],
                 max_tokens=8000,
             )
         except Exception as e:
@@ -1820,6 +1848,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await msg.reply_text(
         "وصلني ملفك ✅ شنو تريد أسوي بيه؟ اختار من الأزرار:\n"
         "أو اكتب تحت الملف: PDF أو MCQ أو ملخص\n"
+        "وتكدر تختار اللغة: عربي أو English أو الاثنين 🌐\n"
         "وباقي أوامرك شغالة: /sum /pdf /exam /file /quiz",
         reply_markup=doc_menu_kb(),
     )
