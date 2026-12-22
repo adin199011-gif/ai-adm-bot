@@ -1082,12 +1082,12 @@ async def build_pdf(notes: str) -> str:
                 story.append(Spacer(1, 8))
             i = j
             continue
-        safe = shape(esc(line)) if ok else line
         if line.startswith("#"):
-            text = safe.lstrip("#").strip()
             lvl = min(len(line) - len(line.lstrip("#")), 3)
-            story.append(Paragraph(text, heading if lvl == 1 else heading2))
+            plain = esc(line.lstrip("#").strip())
+            story.append(Paragraph(shape(plain) if ok else plain, heading if lvl == 1 else heading2))
         else:
+            safe = shape(esc(line)) if ok else line
             story.append(Paragraph(safe, body))
         story.append(Spacer(1, 4))
         i += 1
@@ -1903,6 +1903,41 @@ def _docx_blocks(data: bytes) -> list:
     return blocks
 
 
+def _pdf_page_images(page) -> list:
+    out: list = []
+    try:
+        for im in page.images:
+            if getattr(im, "data", None):
+                out.append(im.data)
+    except Exception:
+        pass
+    if out:
+        return out
+    try:
+        res = page.get("/Resources") or {}
+        xobjs = res.get("/XObject") or {}
+        for _name, ref in xobjs.items():
+            try:
+                obj = ref.get_object()
+                if obj.get("/Subtype") == "/Image":
+                    raw = obj.get_data()
+                    if raw:
+                        out.append(raw)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
+
+
+def _looks_like_heading(line: str) -> bool:
+    if len(line) > 60 or not line:
+        return False
+    if line.endswith((".", ":", ";", "?", "!")):
+        return False
+    return not line.startswith(("•", "-", "*", "|"))
+
+
 def _pdf_blocks(data: bytes) -> list:
     from pypdf import PdfReader
 
@@ -1912,13 +1947,14 @@ def _pdf_blocks(data: bytes) -> list:
         text = (page.extract_text() or "").strip()
         for line in text.splitlines():
             line = line.strip()
-            if line:
+            if not line:
+                continue
+            if _looks_like_heading(line):
+                blocks.append(("h2", line))
+            else:
                 blocks.append(("p", line))
-        try:
-            for im in page.images:
-                blocks.append(("img", im.data))
-        except Exception:
-            pass
+        for blob in _pdf_page_images(page):
+            blocks.append(("img", blob))
     return blocks
 
 
@@ -1938,6 +1974,10 @@ def extract_doc_blocks(filename: str, data: bytes) -> list:
     if total_img > 15 * 1024 * 1024:
         blocks = [b for b in blocks if b[0] != "img"]
     return blocks
+
+
+def images_blocks(chat_id: int) -> list:
+    return [b for b in RICH_CACHE.get(chat_id, []) if b[0] == "img"]
 
 
 def build_rich_docx(blocks: list) -> str:
@@ -2121,6 +2161,9 @@ def doc_menu_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🖼 نسخة منسقة PDF", callback_data="d:richpdf"),
             ],
             [
+                InlineKeyboardButton("✨ منسق + تحسين AI", callback_data="d:richai"),
+            ],
+            [
                 InlineKeyboardButton("🌐 العربية", callback_data="d:lang_ar"),
                 InlineKeyboardButton("🌐 English", callback_data="d:lang_en"),
                 InlineKeyboardButton("🌐 عربي+English", callback_data="d:lang_both"),
@@ -2196,6 +2239,41 @@ async def run_doc_action(msg, action: str) -> None:
         return
     lang = DOC_LANG.get(chat_id, "ar")
     lang_str = LANG_STR.get(lang, LANG_STR["ar"])
+    if action == "richai":
+        await _set_menu_text(msg, f"⏳ أحسّن النص مع الصور ({LANG_NAMES.get(lang, 'العربية')})...")
+        try:
+            notes = await gemini_generate(
+                [{"role": "user", "parts": [{"text": NOTES_FROM_FILE.format(lang=lang_str) + text}]}],
+                max_tokens=6000,
+            )
+        except Exception as e:
+            await msg.reply_text(f"ما كدرت أحسّن النص: {e}")
+            return
+        blocks: list = []
+        for l in notes.splitlines():
+            if not l.strip():
+                continue
+            if l.startswith("##"):
+                blocks.append(("h2", l.lstrip("#").strip()))
+            elif l.startswith("#"):
+                blocks.append(("h1", l.lstrip("#").strip()))
+            else:
+                blocks.append(("p", l.strip()))
+        blocks += images_blocks(chat_id)
+        try:
+            path = build_rich_docx(blocks)
+            try:
+                with open(path, "rb") as fh:
+                    await msg.reply_document(document=fh, filename="AI_ADM_Smart.docx",
+                                             caption="النسخة المحسّنة بالذكاء الاصطناعي + صور الملف ✨")
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        except Exception as e:
+            await msg.reply_text(f"ما كدرت أسوي الملف: {e}")
+        return
     if action in ("richw", "richpdf"):
         blocks = RICH_CACHE.get(chat_id)
         if not blocks:
