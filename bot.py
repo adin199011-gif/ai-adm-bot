@@ -527,15 +527,24 @@ async def pollinations_image(prompt: str) -> bytes:
     base = POLLINATIONS_URL.format(prompt=urllib.parse.quote(prompt))
     sep = "&" if "?" in base else "?"
     last_status = None
-    for attempt in range(3):
-        url = f"{base}{sep}width=1024&height=1024&nologo=true&seed={int(time.time()) + attempt}"
+    for attempt in range(2):
+        url = f"{base}{sep}width=1024&height=1024&seed={int(time.time()) + attempt}"
         async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
             r = await client.get(url)
         last_status = r.status_code
         if r.status_code == 200 and r.content and "image" in r.headers.get("content-type", ""):
             return r.content
-        if attempt < 2:
-            await asyncio.sleep(3)
+        if attempt == 0:
+            wait = 45
+            ra = r.headers.get("retry-after")
+            if ra:
+                try:
+                    wait = int(float(ra))
+                except ValueError:
+                    pass
+            await asyncio.sleep(max(5, min(wait, 70)))
+    if last_status == 402:
+        raise GeminiError("خدمة الصور المجانية عندها حد صورة كل 45 ثانية. جرّب بعد دقيقة.")
     if last_status != 200:
         raise GeminiError(f"خدمة الصور ردّت ({last_status}). جرّب بعد شوية.")
     raise GeminiError("خدمة الصور ما رجّعت صورة. جرّب بعد شوية.")
