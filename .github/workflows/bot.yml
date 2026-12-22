@@ -2,12 +2,12 @@ name: AI ADM bot
 
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "0 * * * *"
   workflow_dispatch:
 
 concurrency:
   group: ai-adm-bot
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -32,7 +32,9 @@ jobs:
         run: |
           git config user.email "actions@users.noreply.github.com"
           git config user.name "ai-adm-bot"
-          git add -f ai_adm.sqlite3 || true
+          date -u >> heartbeat.txt
+          git add heartbeat.txt
+          if [ -f ai_adm.sqlite3 ]; then git add -f ai_adm.sqlite3; fi
           git diff --cached --quiet || git commit -m "save chat history"
           git pull --rebase --autostash || true
           git push || true
