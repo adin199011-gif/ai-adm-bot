@@ -132,9 +132,8 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • أرسل رسالة صوتية وراح أفهمها وأرد عليك
 • /stats و /users و /chat: إحصائيات ومستخدمين ومحادثات (للمالك)
 
-وتكدر ترسل ملف PDF أو DOCX أو TXT وراح ألخصه، أو صورة صفحة كتاب وراح أقراها.
-وتكدر تكتب سؤالك مع الملف (بالوصف تحت الملف) وأجاوبك من محتواه.
-إذا كتبت PDF تحت الملف يطلعلك ملخص الملف نفسه كملف PDF.
+أرسل ملف PDF أو DOCX أو TXT وراح أسألك: تريد ملخص PDF أو MCQs أو الاثنين معاً ✅
+وكذلك صورة صفحة كتاب راح أقراها.
 
 • /plan المواد وتواريخ الامتحانات: خطة مراجعة
 • /flashcards موضوع: بطاقات مراجعة سؤال وجواب
@@ -204,6 +203,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     await q.answer()
     data = q.data or ""
+    if data.startswith("d:"):
+        await run_doc_action(q.message, data[2:])
+        return
     if not data.startswith("m:"):
         return
     action = data[2:]
@@ -1266,7 +1268,7 @@ async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "د) الخيار الرابع\n"
                 "2. نص السؤال الثاني\n"
                 "أ) ...\n"
-                "وهكذا حتى 15 سؤالاً على الأقل (أو 10 إذا كان الموضوع قصيراً).\n"
+                "وهكذا حتى 25 سؤالاً على الأقل (أو 15 إذا كان الموضوع قصيراً).\n"
                 "## أسئلة مقالية قصيرة\n"
                 "1. سؤال قصير\n"
                 "2. سؤال قصير\n"
@@ -1278,7 +1280,7 @@ async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "قواعد مهمة: كل خيار في سطر مستقل، لا تكتب أي رموز ماركداون مثل ** أو *، "
                 "لا تكتب أي حديث عن الملفات أو تعليمات نسخ ولصق، ولا تكرر السؤال في الأجوبة. "
                 "الموضوع:\n\n" + topic[:MAX_TEXT_CHARS]}]}],
-            max_tokens=4096,
+            max_tokens=8000,
         )
     except Exception as e:
         await msg.reply_text(f"ما كدرت أعمل الامتحان: {e}")
@@ -1629,6 +1631,114 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await msg.reply_text(answer)
 
 
+DOC_CACHE: dict[int, str] = {}
+
+NOTES_FROM_FILE = (
+    "اعمل من محتوى الملف التالي ملخصاً/ملاحظات مفصلة ومنظمة بلغة المستخدم تغطي كل أفكار الملف وفقره، "
+    "بعناوين قصيرة تبدأ بـ # ونقاط تبدأ بـ -, وبدون أي تنسيق ماركداون (بدون **)، "
+    "وبدون أي حديث عن الملفات أو نسخ ولصق. محتوى الملف:\n\n"
+)
+
+MCQ_FROM_FILE = (
+    "اعمل من محتوى الملف التالي امتحان اختيار من متعدد (MCQ) شامل، بلغة المستخدم. "
+    "وزّع الأسئلة على كل أقسام الملف وغطّ كل الأفكار المهمة، واجعل عددها بين 25 و40 سؤالاً. "
+    "اتبع هذا الشكل بالضبط:\n"
+    "# امتحان MCQ\n"
+    "1. نص السؤال\n"
+    "أ) الخيار الأول\n"
+    "ب) الخيار الثاني\n"
+    "ج) الخيار الثالث\n"
+    "د) الخيار الرابع\n"
+    "2. نص السؤال الثاني\n"
+    "أ) ...\n"
+    "# نموذج الأجوبة\n"
+    "1. ب\n"
+    "2. أ\n"
+    "قواعد مهمة: كل خيار في سطر مستقل، لا تكتب أي ** أو *، لا تكتب حديثاً عن الملفات "
+    "أو تعليمات نسخ ولصق، ولا تعد نص السؤال في الأجوبة. محتوى الملف:\n\n"
+)
+
+
+def doc_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("📕 ملخص PDF", callback_data="d:pdf"),
+                InlineKeyboardButton("🎯 MCQs (Word)", callback_data="d:mcq"),
+            ],
+            [
+                InlineKeyboardButton("📕+🎯 PDF و MCQs", callback_data="d:both"),
+                InlineKeyboardButton("📄 ملخص Word", callback_data="d:word"),
+            ],
+            [
+                InlineKeyboardButton("💬 ملخص بالشات", callback_data="d:sum"),
+            ],
+        ]
+    )
+
+
+async def _send_docx(msg, notes: str, filename: str, caption: str) -> None:
+    path = build_docx(notes)
+    try:
+        with open(path, "rb") as fh:
+            await msg.reply_document(document=fh, filename=filename, caption=caption)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+async def _send_pdf(msg, notes: str, filename: str = "AI_ADM_Notes.pdf") -> None:
+    path = await build_pdf(notes)
+    try:
+        with open(path, "rb") as fh:
+            await msg.reply_document(
+                document=fh, filename=filename, caption="ملخص الملف PDF جاهز 📄"
+            )
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+async def run_doc_action(msg, action: str) -> None:
+    chat_id = msg.chat_id
+    text = DOC_CACHE.get(chat_id, "")
+    if not text:
+        await msg.reply_text("الملف صار قديم — دزه مرة ثانية وأختارلك.")
+        return
+    await msg.reply_text("اشتغل عليه، ثواني...")
+    if action in ("pdf", "word", "both", "sum"):
+        try:
+            notes = await gemini_generate(
+                [{"role": "user", "parts": [{"text": NOTES_FROM_FILE + text}]}],
+                max_tokens=6000,
+            )
+        except Exception as e:
+            await msg.reply_text(f"ما كدرت ألخص الملف: {e}")
+            notes = ""
+        if notes:
+            if action == "sum":
+                await msg.reply_text(notes[:3900])
+            elif action == "pdf":
+                await _send_pdf(msg, notes)
+            elif action == "word":
+                await _send_docx(msg, notes, "AI_ADM_Notes.docx", "ملاحظاتك جاهزة 📄")
+            elif action == "both":
+                await _send_pdf(msg, notes)
+    if action in ("mcq", "both"):
+        try:
+            qs = await gemini_generate(
+                [{"role": "user", "parts": [{"text": MCQ_FROM_FILE + text}]}],
+                max_tokens=8000,
+            )
+            await _send_docx(msg, qs, "AI_ADM_MCQ.docx", "امتحان الـ MCQ جاهز 📝")
+        except Exception as e:
+            await msg.reply_text(f"ما كدرت أسوي الـ MCQ: {e}")
+
+
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -1655,53 +1765,26 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await msg.reply_text("الملف ما بيه نص أقراه (يمكن صور ممسوحة).")
         return
     clipped = text[:MAX_TEXT_CHARS]
-    caption = (msg.caption or "").strip()
-    want_pdf = "pdf" in caption.lower()
-    instruction = caption or (
-        "لخّص محتوى الملف التالي بلغة المستخدم، بنقاط قصيرة مع الأفكار الرئيسية، "
-        "وابقَ على محتوى الملف نفسه ولا تتحدث عن أي موضوع سابق."
-    )
-    if want_pdf:
-        instruction = (
-            "اعمل من محتوى الملف التالي ملاحظات/ملخصاً مفصلاً ومنظماً بلغة المستخدم، "
-            "بعناوين قصيرة تبدأ بـ # ونقاط تبدأ بـ -, وبدون أي تنسيق ماركداون (بدون **)، "
-            "وبدون أي حديث عن PDF أو الملفات أو تعليمات نسخ ولصق. عن محتوى الملف نفسه:"
-        )
-    try:
-        answer = await gemini_generate(
-            get_history(msg.chat_id)
-            + [
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "text": instruction + "\n\nمحتوى الملف:\n\n" + clipped
-                        }
-                    ],
-                }
-            ],
-            max_tokens=4096,
-        )
-    except Exception as e:
-        await msg.reply_text(f"ما كدرت ألخص الملف: {e}")
+    DOC_CACHE[msg.chat_id] = clipped
+    if len(DOC_CACHE) > 50:
+        DOC_CACHE.pop(next(iter(DOC_CACHE)))
+    cap = (msg.caption or "").strip().lower()
+    action = None
+    if "pdf" in cap:
+        action = "both" if any(k in cap for k in ("mcq", "امتحان", "اختيار")) else "pdf"
+    elif any(k in cap for k in ("mcq", "امتحان", "اختيار من متعدد")):
+        action = "mcq"
+    elif any(k in cap for k in ("ملخص", "لخص", "تلخيص")):
+        action = "sum"
+    if action:
+        await run_doc_action(msg, action)
         return
-    add_history(msg.chat_id, "user", caption or "[ملف]")
-    add_history(msg.chat_id, "model", answer[:2000])
-    if want_pdf:
-        try:
-            path = await build_pdf(answer)
-            with open(path, "rb") as fh:
-                await msg.reply_document(
-                    document=fh, filename="AI_ADM_Notes.pdf", caption="ملخص الملف PDF جاهز 📄"
-                )
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-            return
-        except Exception as e:
-            log.warning("file pdf export failed: %s", e)
-    await msg.reply_text(answer)
+    await msg.reply_text(
+        "وصلني ملفك ✅ شنو تريد أسوي بيه؟ اختار من الأزرار:\n"
+        "أو اكتب تحت الملف: PDF أو MCQ أو ملخص\n"
+        "وباقي أوامرك شغالة: /sum /pdf /exam /file /quiz",
+        reply_markup=doc_menu_kb(),
+    )
 
 
 # --------------------------------------------------------------------------
