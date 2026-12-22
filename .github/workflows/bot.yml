@@ -37,6 +37,10 @@ jobs:
           DAILY_LIMIT: ${{ vars.DAILY_LIMIT }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           GEMINI_IMAGE_MODEL: ${{ vars.GEMINI_IMAGE_MODEL }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
+          HF_IMAGE_MODEL: ${{ vars.HF_IMAGE_MODEL }}
+          TOGETHER_IMAGE_MODEL: ${{ vars.TOGETHER_IMAGE_MODEL }}
         run: timeout 21000 python bot.py || true
       - name: Save chat history (encrypted)
         if: always()

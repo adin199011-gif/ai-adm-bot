@@ -4,14 +4,18 @@ Features: chat with an AI model, summarize text or files (PDF/DOCX/TXT),
 create downloadable DOCX study files, generate images, voice notes,
 quizzes, saved notes and reminders.
 
-Text and vision use the Google Gemini API (free tier); images use
-Pollinations (free, no key) by default.
+Text and vision use the Google Gemini API (free tier); images try a chain of
+free image providers (Together, Hugging Face, Gemini, Pollinations).
 
 Environment variables:
   TELEGRAM_BOT_TOKEN   required  token from @BotFather
   GEMINI_API_KEY       required  key from https://aistudio.google.com/apikey
   GEMINI_MODEL         optional  default: gemini-3.5-flash-lite
   GEMINI_IMAGE_MODEL   optional  e.g. gemini-3.1-flash-image to use Gemini for images
+  HF_TOKEN             optional  Hugging Face token for FLUX images
+  HF_IMAGE_MODEL       optional  default: black-forest-labs/FLUX.1-schnell
+  TOGETHER_API_KEY     optional  Together AI key for FLUX images
+  TOGETHER_IMAGE_MODEL optional  default: black-forest-labs/FLUX.1-schnell-Free
   POLLINATIONS_URL     optional  template with {prompt}
   ALLOWED_USER_IDS     optional  comma-separated Telegram numeric user ids
   ADMIN_ID             optional  telegram numeric id of the owner (admin)
@@ -19,7 +23,7 @@ Environment variables:
   DB_PATH              optional  sqlite path, default: ai_adm.sqlite3
   PORT                 optional  if set, serves a tiny HTTP health check
   WEBHOOK_URL          optional  public base URL; runs a webhook server on PORT
-                                 instead of polling (set automatically on Render)
+                                 instead of polling
   WEBHOOK_SECRET       optional  secret token for the webhook
 """
 
@@ -67,6 +71,12 @@ WEBHOOK_URL = (
     os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or ""
 ).strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
+HF_IMAGE_MODEL = (os.environ.get("HF_IMAGE_MODEL") or "black-forest-labs/FLUX.1-schnell").strip()
+TOGETHER_API_KEY = os.environ.get("TOGETHER_API_KEY", "").strip()
+TOGETHER_IMAGE_MODEL = (
+    os.environ.get("TOGETHER_IMAGE_MODEL") or "black-forest-labs/FLUX.1-schnell-Free"
+).strip()
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT") or 0)
 HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "20"))
@@ -527,13 +537,68 @@ async def pollinations_image(prompt: str) -> bytes:
     return r.content
 
 
+async def hf_image(prompt: str) -> bytes:
+    url = "https://router.huggingface.co/hf-inference/models/" + HF_IMAGE_MODEL
+    async with httpx.AsyncClient(timeout=180) as client:
+        r = await client.post(
+            url,
+            headers={"Authorization": "Bearer " + HF_TOKEN, "Content-Type": "application/json"},
+            json={"inputs": prompt},
+        )
+    if r.status_code != 200 or not r.content:
+        raise GeminiError(f"Hugging Face ({r.status_code}).")
+    if "image" not in r.headers.get("content-type", ""):
+        raise GeminiError("Hugging Face ما رجّع صورة.")
+    return r.content
+
+
+async def together_image(prompt: str) -> bytes:
+    url = "https://api.together.xyz/v1/images/generations"
+    body = {
+        "model": TOGETHER_IMAGE_MODEL,
+        "prompt": prompt,
+        "width": 1024,
+        "height": 1024,
+        "steps": 4,
+        "n": 1,
+        "response_format": "b64_json",
+    }
+    async with httpx.AsyncClient(timeout=180) as client:
+        r = await client.post(
+            url,
+            headers={
+                "Authorization": "Bearer " + TOGETHER_API_KEY,
+                "Content-Type": "application/json",
+            },
+            json=body,
+        )
+    if r.status_code != 200:
+        raise GeminiError(f"Together ({r.status_code}): {r.text[:200]}")
+    data = r.json()
+    try:
+        b64 = data["data"][0]["b64_json"]
+    except (KeyError, IndexError, TypeError):
+        raise GeminiError("Together ما رجّع صورة.")
+    return base64.b64decode(b64)
+
+
 async def make_image(prompt: str) -> bytes:
+    providers = []
+    if TOGETHER_API_KEY:
+        providers.append(("together", together_image))
+    if HF_TOKEN:
+        providers.append(("huggingface", hf_image))
     if GEMINI_IMAGE_MODEL:
+        providers.append(("gemini", gemini_image))
+    providers.append(("pollinations", pollinations_image))
+    last_error = None
+    for name, fn in providers:
         try:
-            return await gemini_image(prompt)
-        except Exception:
-            log.exception("gemini image failed, falling back to pollinations")
-    return await pollinations_image(prompt)
+            return await fn(prompt)
+        except Exception as e:
+            last_error = e
+            log.warning("image provider %s failed: %s", name, e)
+    raise GeminiError(f"كل خدمات الصور مشغولة هسه، جرّب بعد شوية. {last_error}".strip())
 
 
 # --------------------------------------------------------------------------
