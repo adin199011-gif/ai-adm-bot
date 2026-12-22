@@ -44,7 +44,7 @@ import urllib.parse
 from pathlib import Path
 
 import httpx
-from telegram import Update
+from telegram import ReplyKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
@@ -114,7 +114,29 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • أرسل رسالة صوتية وراح أفهمها وأرد عليك
 • /stats و /users و /chat: إحصائيات ومستخدمين ومحادثات (للمالك)
 
-وتكدر ترسل ملف PDF أو DOCX أو TXT وراح ألخصه، أو صورة صفحة كتاب وراح أقراها."""
+وتكدر ترسل ملف PDF أو DOCX أو TXT وراح ألخصه، أو صورة صفحة كتاب وراح أقراها.
+
+• /plan المواد وتواريخ الامتحانات: خطة مراجعة
+• /flashcards موضوع: بطاقات مراجعة سؤال وجواب
+• /exam موضوع: امتحان تجريبي كملف Word
+• /broadcast نص: إرسال رسالة لكل المستخدمين (للمالك)"""
+
+MAIN_MENU = ReplyKeyboardMarkup(
+    [
+        ["📚 خطة مراجعة", "🃏 بطاقات مراجعة"],
+        ["📝 امتحان تجريبي", "📄 ملف Word"],
+        ["🎨 صورة", "❓ المساعدة"],
+    ],
+    resize_keyboard=True,
+)
+
+MENU_HINTS = {
+    "📚 خطة مراجعة": "اكتب: /plan المواد وتواريخ الامتحانات — مثال: /plan رياضيات الخميس، كيمياء 20/1",
+    "🃏 بطاقات مراجعة": "اكتب: /flashcards الموضوع — مثال: /flashcards الخلية",
+    "📝 امتحان تجريبي": "اكتب: /exam الموضوع — مثال: /exam الفيزياء",
+    "📄 ملف Word": "اكتب: /file الموضوع — مثال: /file ملخص الخلية",
+    "🎨 صورة": "اكتب: /img وصف الصورة — مثال: /img قطة",
+}
 
 
 # --------------------------------------------------------------------------
@@ -737,14 +759,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
     touch_user(update)
-    await update.message.reply_text(HELP_TEXT)
+    await update.message.reply_text(HELP_TEXT, reply_markup=MAIN_MENU)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
     touch_user(update)
-    await update.message.reply_text(HELP_TEXT)
+    await update.message.reply_text(HELP_TEXT, reply_markup=MAIN_MENU)
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -928,6 +950,128 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await msg.reply_text(answer)
 
 
+async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
+    details = " ".join(context.args).strip()
+    if not details:
+        await update.message.reply_text(
+            "اكتب: /plan المواد وتواريخ الامتحانات — مثال: /plan رياضيات الخميس، كيمياء 20/1"
+        )
+        return
+    await typing(context, update.effective_chat.id)
+    try:
+        answer = await gemini_generate(
+            [{"role": "user", "parts": [{"text":
+                "اعمل خطة مراجعة عملية ومنظمة للطالب حسب المواد والتواريخ التالية. "
+                "قسّمها على الأيام، وحدد لكل يوم ماذا يدرس وكم ساعة، وأضف نصائح قصيرة للمراجعة. "
+                "اكتبها بلغة المستخدم، بشكل واضح ومرتب:\n\n" + details[:MAX_TEXT_CHARS]}]}],
+            max_tokens=2048,
+        )
+    except Exception as e:
+        await update.message.reply_text(f"ما كدرت أعمل الخطة: {e}")
+        return
+    await update.message.reply_text(answer[:3900])
+
+
+async def cmd_flashcards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
+    topic = " ".join(context.args).strip()
+    if not topic:
+        await update.message.reply_text("اكتب: /flashcards الموضوع — مثال: /flashcards الخلية")
+        return
+    await typing(context, update.effective_chat.id)
+    try:
+        answer = await gemini_generate(
+            [{"role": "user", "parts": [{"text":
+                "اعمل 10 بطاقات مراجعة (سؤال وجواب) قصيرة وواضحة عن الموضوع التالي، "
+                "بلغة المستخدم، بهذا الشكل:\n🃏 س: ...\n✅ ج: ...\n\nالموضوع:\n\n" + topic[:MAX_TEXT_CHARS]}]}],
+            max_tokens=2048,
+        )
+    except Exception as e:
+        await update.message.reply_text(f"ما كدرت أعمل البطاقات: {e}")
+        return
+    await update.message.reply_text(answer[:3900])
+
+
+async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
+    msg = update.message
+    topic = " ".join(context.args).strip()
+    if not topic:
+        await msg.reply_text("اكتب: /exam الموضوع — مثال: /exam الفيزياء")
+        return
+    await typing(context, msg.chat_id)
+    try:
+        notes = await gemini_generate(
+            [{"role": "user", "parts": [{"text":
+                "اعمل امتحان تجريبي كامل عن الموضوع التالي، بلغة المستخدم. "
+                "قسمه إلى: أسئلة اختيار من متعدد، أسئلة مقالية قصيرة، ومسائل (إن كانت تناسب الموضوع). "
+                "اكتب الدرجة لكل سؤال، وفي النهاية قسم بعنوان '# نموذج الأجوبة' فيه الحلول. "
+                "استخدم عناوين تبدأ بـ # ونقاط مرتبة. الموضوع:\n\n" + topic[:MAX_TEXT_CHARS]}]}],
+            max_tokens=4096,
+        )
+    except Exception as e:
+        await msg.reply_text(f"ما كدرت أعمل الامتحان: {e}")
+        return
+    path = build_docx(notes)
+    try:
+        with open(path, "rb") as fh:
+            await msg.reply_document(
+                document=fh, filename="AI_ADM_Exam.docx", caption="امتحانك التجريبي جاهز 📝"
+            )
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        await update.message.reply_text("هذا الأمر للمالك فقط.")
+        return
+    msg = update.message
+    text = " ".join(context.args).strip()
+    if not text and msg.reply_to_message and msg.reply_to_message.text:
+        text = msg.reply_to_message.text
+    if not text:
+        await msg.reply_text("اكتب: /broadcast النص — أو رُد على رسالة بـ /broadcast")
+        return
+    conn = _db()
+    try:
+        rows = conn.execute("SELECT user_id FROM users").fetchall()
+    finally:
+        conn.close()
+    sent = 0
+    failed = 0
+    for (uid,) in rows:
+        try:
+            await context.bot.send_message(chat_id=uid, text=text[:3900])
+            sent += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.05)
+    report = f"انرسلت لـ {sent} مستخدم"
+    if failed:
+        report += f" وفشلت لـ {failed}"
+    await msg.reply_text(report)
+
+
 async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -1054,6 +1198,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     text = (msg.text or "").strip()
     if not text:
+        return
+    if text in MENU_HINTS:
+        await msg.reply_text(MENU_HINTS[text], reply_markup=MAIN_MENU)
+        return
+    if text == "❓ المساعدة":
+        await msg.reply_text(HELP_TEXT, reply_markup=MAIN_MENU)
         return
     await typing(context, msg.chat_id)
     if is_image_request(text):
@@ -1221,6 +1371,10 @@ def main() -> None:
     app.add_handler(CommandHandler("notes", cmd_notes))
     app.add_handler(CommandHandler("shownote", cmd_shownote))
     app.add_handler(CommandHandler("delnote", cmd_delnote))
+    app.add_handler(CommandHandler("plan", cmd_plan))
+    app.add_handler(CommandHandler("flashcards", cmd_flashcards))
+    app.add_handler(CommandHandler("exam", cmd_exam))
+    app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("remind", cmd_remind))
     app.add_handler(CommandHandler("reminders", cmd_reminders))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
