@@ -852,22 +852,99 @@ def strip_md(text: str) -> str:
     return "\n".join(clean_markdown(l) for l in (text or "").splitlines())
 
 
+def _split_table_row(line: str) -> list[str]:
+    t = line.strip()
+    if t.startswith("|"):
+        t = t[1:]
+    if t.endswith("|"):
+        t = t[:-1]
+    return [c.strip() for c in t.split("|")]
+
+
+def _is_sep_row(cells: list[str]) -> bool:
+    if not cells:
+        return False
+    seen = False
+    for c in cells:
+        key = c.replace(" ", "")
+        if not key:
+            continue
+        if not re.fullmatch(r":?-{2,}:?", key):
+            return False
+        seen = True
+    return seen
+
+
+DOCX_HEADING_COLORS = {
+    1: (0x1F, 0x3A, 0x5F),
+    2: (0x0E, 0x6B, 0x6B),
+    3: (0x5B, 0x3A, 0x8E),
+}
+
+
 def build_docx(notes: str) -> str:
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Cm, Pt, RGBColor
 
     doc = Document()
-    for raw in notes.splitlines():
-        line = clean_markdown(raw)
-        if not line.strip():
+    try:
+        doc.styles["Normal"].font.name = "Arial"
+        doc.styles["Normal"].font.size = Pt(12)
+    except Exception:
+        pass
+    lines = notes.splitlines()
+    i = 0
+    while i < len(lines):
+        line = clean_markdown(lines[i])
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+        if stripped.startswith("|") and stripped.count("|") >= 2:
+            rows: list[list[str]] = []
+            j = i
+            while j < len(lines) and clean_markdown(lines[j]).strip().startswith("|"):
+                cells = _split_table_row(clean_markdown(lines[j]))
+                if not _is_sep_row(cells):
+                    rows.append(cells)
+                j += 1
+            if rows:
+                ncol = max(len(r) for r in rows)
+                table = doc.add_table(rows=0, cols=ncol)
+                try:
+                    table.style = "Light Grid Accent 1"
+                except Exception:
+                    pass
+                for ri, row in enumerate(rows):
+                    cs = table.add_row().cells
+                    for ci in range(ncol):
+                        cs[ci].text = row[ci] if ci < len(row) else ""
+                        if ri == 0:
+                            for para in cs[ci].paragraphs:
+                                for run in para.runs:
+                                    run.bold = True
+            i = j
             continue
         if line.startswith("#"):
             level = min(len(line) - len(line.lstrip("#")), 3)
             text = line.lstrip("#").strip()
             doc.add_heading(text, level=level)
+            para = doc.paragraphs[-1]
+            rgb = DOCX_HEADING_COLORS.get(level)
+            if rgb:
+                for run in para.runs:
+                    run.font.color.rgb = RGBColor(*rgb)
         else:
-            p = doc.add_paragraph(line)
-            p.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            indent = len(line) - len(line.lstrip(" "))
+            para = doc.add_paragraph(line.strip())
+            para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            if indent:
+                try:
+                    para.paragraph_format.left_indent = Cm(min(indent, 10) * 0.4)
+                except Exception:
+                    pass
+        i += 1
     fd, path = tempfile.mkstemp(suffix=".docx")
     os.close(fd)
     doc.save(path)
@@ -894,12 +971,13 @@ async def _ensure_pdf_font() -> bool:
 
 
 async def build_pdf(notes: str) -> str:
+    from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
     from reportlab.lib.units import cm
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
     ok = await _ensure_pdf_font()
     if ok:
@@ -914,29 +992,78 @@ async def build_pdf(notes: str) -> str:
         except Exception:
             return s
 
+    def esc(s: str) -> str:
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
     font = "Amiri" if ok else "Helvetica"
     styles = getSampleStyleSheet()
     heading = ParagraphStyle(
-        "h", parent=styles["Heading2"], fontName=font, alignment=2, fontSize=15, leading=22
+        "h", parent=styles["Heading2"], fontName=font, alignment=2, fontSize=15,
+        leading=22, textColor=colors.HexColor("#1F3A5F"),
+    )
+    heading2 = ParagraphStyle(
+        "h2", parent=styles["Heading3"], fontName=font, alignment=2, fontSize=13,
+        leading=20, textColor=colors.HexColor("#0E6B6B"),
     )
     body = ParagraphStyle(
         "b", parent=styles["BodyText"], fontName=font, alignment=2, fontSize=12, leading=20
     )
+    cell = ParagraphStyle(
+        "c", parent=styles["BodyText"], fontName=font, alignment=1, fontSize=10.5, leading=16
+    )
+    cell_head = ParagraphStyle(
+        "ch", parent=cell, textColor=colors.HexColor("#FFFFFF")
+    )
     story = []
-    for raw in notes.splitlines():
-        line = clean_markdown(raw).strip()
+    lines = notes.splitlines()
+    i = 0
+    while i < len(lines):
+        line = clean_markdown(lines[i]).strip()
         if not line:
+            i += 1
             continue
-        safe = (
-            shape(line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
-            if ok
-            else line
-        )
+        if line.startswith("|") and line.count("|") >= 2:
+            rows: list[list[str]] = []
+            j = i
+            while j < len(lines) and clean_markdown(lines[j]).strip().startswith("|"):
+                cells = _split_table_row(clean_markdown(lines[j]))
+                if not _is_sep_row(cells):
+                    rows.append(cells)
+                j += 1
+            if rows:
+                ncol = max(len(r) for r in rows)
+                data = []
+                for ri, r in enumerate(rows):
+                    data.append([
+                        Paragraph(shape(esc(r[c])) if c < len(r) and r[c] else "",
+                                  cell_head if ri == 0 else cell)
+                        for c in range(ncol)
+                    ])
+                tbl = Table(data, repeatRows=1)
+                tbl.setStyle(
+                    TableStyle(
+                        [
+                            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#9AA7B4")),
+                            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F3A5F")),
+                            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                            ("TOPPADDING", (0, 0), (-1, -1), 4),
+                            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                        ]
+                    )
+                )
+                story.append(tbl)
+                story.append(Spacer(1, 8))
+            i = j
+            continue
+        safe = shape(esc(line)) if ok else line
         if line.startswith("#"):
-            story.append(Paragraph(safe.lstrip("# ").strip(), heading))
+            text = safe.lstrip("#").strip()
+            lvl = min(len(line) - len(line.lstrip("#")), 3)
+            story.append(Paragraph(text, heading if lvl == 1 else heading2))
         else:
             story.append(Paragraph(safe, body))
         story.append(Spacer(1, 4))
+        i += 1
     fd, path = tempfile.mkstemp(suffix=".pdf")
     os.close(fd)
     doc = SimpleDocTemplate(path, pagesize=A4, rightMargin=2 * cm, leftMargin=2 * cm)
@@ -1650,9 +1777,16 @@ LANG_STR = {
 LANG_NAMES = {"ar": "العربية", "en": "English", "both": "عربي + English"}
 
 NOTES_FROM_FILE = (
-    "اعمل من محتوى الملف التالي ملخصاً/ملاحظات مفصلة ومنظمة {lang} تغطي كل أفكار الملف وفقره، "
-    "بعناوين قصيرة تبدأ بـ # ونقاط تبدأ بـ -, وبدون أي تنسيق ماركداون (بدون **)، "
-    "وبدون أي حديث عن الملفات أو نسخ ولصق. محتوى الملف:\n\n"
+    "اعمل من محتوى الملف التالي ملخصاً/ملاحظات مفصلة ومنظمة {lang} تغطي كل أفكار الملف وفقره. "
+    "اجعلها غنية ومتنوعة بأشكال العرض المناسبة للسياق: "
+    "عناوين رئيسية تبدأ بـ # وعناوين فرعية تبدأ بـ ##، ونقاط تبدأ بـ -, "
+    "وجداول عندما تكون المقارنة مناسبة بهذا الشكل بالضبط: "
+    "| العمود الأول | العمود الثاني |\n|---|---|\n| قيمة | قيمة |، "
+    "وأسهم ← للتسلسل أو السبب والنتيجة (مثل: السبب ← النتيجة)، "
+    "وخريطة ذهنية نصية تحت عنوان # خريطة ذهنية: كل فرع رئيسي بسطر يبدأ بعلامة ثم "
+    "الأفرع الفرعية في سطور تالية تبدأ بمسافات (مثلاً فرع ثم ثلاث مسافات ثم تفصيله). "
+    "وبدون أي تنسيق ماركداون مثل ** أو *، وبدون أي حديث عن الملفات أو نسخ ولصق. "
+    "محتوى الملف:\n\n"
 )
 
 MCQ_FROM_FILE = (
