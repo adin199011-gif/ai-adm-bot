@@ -11,6 +11,7 @@ Environment variables:
   TELEGRAM_BOT_TOKEN   required  token from @BotFather
   GEMINI_API_KEY       required  key from https://aistudio.google.com/apikey
   GEMINI_MODEL         optional  default: gemini-3.5-flash-lite
+  GEMINI_VISION_MODEL  optional  model used for photos if the main one can't see images
   GEMINI_IMAGE_MODEL   optional  e.g. gemini-3.1-flash-image to use Gemini for images
   CF_ACCOUNT_ID        optional  Cloudflare account id for Workers AI images
   CF_API_TOKEN         optional  Cloudflare Workers AI token
@@ -594,6 +595,49 @@ async def gemini_generate(
             reason = data["candidates"][0].get("finishReason", "")
         raise GeminiError(f"ما وصلني رد من الموديل. {reason}".strip())
     return text
+
+
+VISION_REFUSAL_HINTS = (
+    "لا يمكنني رؤية",
+    "لا أستطيع رؤية",
+    "لا يمكنني رؤيه",
+    "لا أرى الصور",
+    "لا يمكنني رؤية الصور",
+    "لا تظهر عندي الصورة",
+    "لم تصلني صورة",
+    "can't see the image",
+    "cannot see the image",
+    "can't view the image",
+    "cannot view the image",
+    "i cannot see",
+    "i can't see",
+)
+
+
+async def vision_reply(chat_id: int, user_parts: list[dict], user_note: str) -> str:
+    models = [GEMINI_MODEL]
+    extra = os.environ.get("GEMINI_VISION_MODEL", "").strip()
+    if extra:
+        models.append(extra)
+    for m in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        if m not in models:
+            models.append(m)
+    last_error = None
+    for m in models:
+        contents = get_history(chat_id) + [{"role": "user", "parts": user_parts}]
+        try:
+            answer = await gemini_generate(contents, system=SYSTEM_CHAT, max_tokens=2048, model=m)
+        except Exception as e:
+            last_error = e
+            continue
+        low = (answer or "").lower()
+        if any(h in low for h in VISION_REFUSAL_HINTS):
+            last_error = GeminiError("الموديل ما شاف الصورة")
+            continue
+        add_history(chat_id, "user", user_note)
+        add_history(chat_id, "model", answer)
+        return answer
+    raise GeminiError(str(last_error) if last_error else "ما كدرت أقرا الصورة")
 
 
 async def chat_reply(chat_id: int, user_parts: list[dict], user_note: str) -> str:
@@ -1325,6 +1369,18 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     msg = update.message
     caption = (msg.caption or "").strip()
+    pending = PENDING.pop(msg.chat_id, None)
+    instr = caption
+    if pending:
+        want = {
+            "plan": "اعمل خطة مراجعة من المواد والتواريخ الموجودة بهذه الصورة.",
+            "flashcards": "اعمل بطاقات مراجعة من محتوى هذه الصورة.",
+            "exam": "اعمل امتحان تجريبي من محتوى هذه الصورة.",
+            "file": "لخص محتوى هذه الصورة كملاحظات دراسة.",
+            "quiz": "اعمل اختبار سريع من محتوى هذه الصورة.",
+            "img": "حوّل هذه الصورة إلى وصف مناسب.",
+        }.get(pending, "")
+        instr = (want + " " + caption).strip()
     await typing(context, msg.chat_id)
     try:
         photo = msg.photo[-1]
@@ -1334,11 +1390,11 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         parts = [
             {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
             {
-                "text": caption
+                "text": instr
                 or "اشرح/لخص محتوى هذه الصورة بلغة المستخدم للدراسة."
             },
         ]
-        answer = await chat_reply(
+        answer = await vision_reply(
             msg.chat_id, parts, caption or "[صورة]"
         )
     except Exception as e:
