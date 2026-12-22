@@ -1201,8 +1201,20 @@ def main() -> None:
         )
     else:
         log.info("AI ADM starting (polling, model: %s)", GEMINI_MODEL)
-        app.run_polling(allowed_updates=Update.ALL_TYPES)
+        app.run_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=-1)
+
+
+def run_forever() -> None:
+    while True:
+        try:
+            main()
+            return
+        except SystemExit:
+            raise
+        except Exception:
+            log.exception("bot crashed, restarting in 10s")
+            time.sleep(10)
 
 
 if __name__ == "__main__":
-    main()
+    run_forever()
