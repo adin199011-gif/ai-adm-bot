@@ -1,7 +1,8 @@
 """AI ADM — a personal Telegram study assistant bot.
 
 Features: chat with an AI model, summarize text or files (PDF/DOCX/TXT),
-create downloadable DOCX study files, and generate images.
+create downloadable DOCX study files, generate images, voice notes,
+quizzes, saved notes and reminders.
 
 Text and vision use the Google Gemini API (free tier); images use
 Pollinations (free, no key) by default.
@@ -13,6 +14,8 @@ Environment variables:
   GEMINI_IMAGE_MODEL   optional  e.g. gemini-3.1-flash-image to use Gemini for images
   POLLINATIONS_URL     optional  template with {prompt}
   ALLOWED_USER_IDS     optional  comma-separated Telegram numeric user ids
+  ADMIN_ID             optional  telegram numeric id of the owner (admin)
+  DAILY_LIMIT          optional  max messages per user per 24h (0 = no limit)
   DB_PATH              optional  sqlite path, default: ai_adm.sqlite3
   PORT                 optional  if set, serves a tiny HTTP health check
   WEBHOOK_URL          optional  public base URL; runs a webhook server on PORT
@@ -64,6 +67,8 @@ WEBHOOK_URL = (
     os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or ""
 ).strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)
+DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT") or 0)
 HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "20"))
 MAX_FILE_MB = 20
 MAX_TEXT_CHARS = 40000
@@ -85,6 +90,10 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • /file: مثل /file ملخص قانون العقوبات — يطلعلك ملف Word جاهز
 • /img: مثل /img رسمة خلية نبات — يولد صورة
 • /id: يعرض رقم حسابك
+• /quiz موضوع: أسئلة اختبار ومراجعة
+• /save نص (أو رُدّ على رسالة): يحفظ ملخص؛ /notes يعرض ملخصاتك
+• /remind 30m نص: تذكير؛ /reminders يعرض تذكيراتك
+• أرسل رسالة صوتية وراح أفهمها وأرد عليك
 • /stats و /users و /chat: إحصائيات ومستخدمين ومحادثات (للمالك)
 
 وتكدر ترسل ملف PDF أو DOCX أو TXT وراح ألخصه، أو صورة صفحة كتاب وراح أقراها."""
@@ -248,6 +257,8 @@ def chat_log_text(arg: str) -> str:
 def is_admin(update: Update) -> bool:
     if update.effective_user is None:
         return False
+    if ADMIN_ID:
+        return update.effective_user.id == ADMIN_ID
     if ALLOWED_USER_IDS:
         return update.effective_user.id in ALLOWED_USER_IDS
     conn = _db()
@@ -262,6 +273,159 @@ def is_admin(update: Update) -> bool:
     finally:
         conn.close()
     return bool(row and row[0] == update.effective_user.id)
+
+
+def over_daily_limit(update: Update) -> bool:
+    if DAILY_LIMIT <= 0 or is_admin(update):
+        return False
+    chat_id = update.effective_chat.id
+    conn = _db()
+    try:
+        since = time.time() - 86400
+        n = conn.execute(
+            "SELECT COUNT(*) FROM history WHERE chat_id = ? AND role = 'user' AND ts >= ?",
+            (chat_id, since),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    return n >= DAILY_LIMIT
+
+
+def _notes_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS notes ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, text TEXT NOT NULL, ts REAL NOT NULL)"
+    )
+
+
+def save_note(user_id: int, text: str) -> int:
+    conn = _db()
+    try:
+        _notes_db(conn)
+        cur = conn.execute(
+            "INSERT INTO notes (user_id, text, ts) VALUES (?, ?, ?)",
+            (user_id, text, time.time()),
+        )
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def list_notes(user_id: int) -> list[tuple]:
+    conn = _db()
+    try:
+        _notes_db(conn)
+        return conn.execute(
+            "SELECT id, text, ts FROM notes WHERE user_id = ? ORDER BY id DESC LIMIT 20",
+            (user_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def get_note(user_id: int, note_id: int):
+    conn = _db()
+    try:
+        _notes_db(conn)
+        return conn.execute(
+            "SELECT id, text FROM notes WHERE id = ? AND user_id = ?",
+            (note_id, user_id),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def delete_note(user_id: int, note_id: int) -> bool:
+    conn = _db()
+    try:
+        _notes_db(conn)
+        cur = conn.execute(
+            "DELETE FROM notes WHERE id = ? AND user_id = ?", (note_id, user_id)
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def _reminders_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS reminders ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, text TEXT NOT NULL, "
+        "due REAL NOT NULL, sent INTEGER NOT NULL DEFAULT 0)"
+    )
+
+
+def add_reminder(chat_id: int, text: str, due: float) -> int:
+    conn = _db()
+    try:
+        _reminders_db(conn)
+        cur = conn.execute(
+            "INSERT INTO reminders (chat_id, text, due) VALUES (?, ?, ?)",
+            (chat_id, text, due),
+        )
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def due_reminders() -> list[tuple]:
+    conn = _db()
+    try:
+        _reminders_db(conn)
+        return conn.execute(
+            "SELECT id, chat_id, text FROM reminders WHERE sent = 0 AND due <= ? ORDER BY due ASC LIMIT 20",
+            (time.time(),),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def mark_reminder_sent(rid: int) -> None:
+    conn = _db()
+    try:
+        _reminders_db(conn)
+        conn.execute("UPDATE reminders SET sent = 1 WHERE id = ?", (rid,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def list_reminders(chat_id: int) -> list[tuple]:
+    conn = _db()
+    try:
+        _reminders_db(conn)
+        return conn.execute(
+            "SELECT id, text, due FROM reminders WHERE chat_id = ? AND sent = 0 ORDER BY due ASC LIMIT 20",
+            (chat_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def parse_when(token: str):
+    token = token.lower().strip()
+    try:
+        if token.endswith("m"):
+            return time.time() + int(token[:-1]) * 60
+        if token.endswith("h"):
+            return time.time() + int(token[:-1]) * 3600
+        if token.endswith("d"):
+            return time.time() + int(token[:-1]) * 86400
+        if ":" in token:
+            hh, mm = token.split(":", 1)
+            now = time.localtime()
+            target = time.mktime(
+                (now.tm_year, now.tm_mon, now.tm_mday, int(hh), int(mm), 0, 0, 0, -1)
+            )
+            if target <= time.time():
+                target += 86400
+            return target
+    except (ValueError, OverflowError):
+        return None
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -478,6 +642,162 @@ async def cmd_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(chat_log_text(" ".join(context.args)))
 
 
+async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
+    msg = update.message
+    topic = " ".join(context.args).strip()
+    if not topic and msg.reply_to_message and msg.reply_to_message.text:
+        topic = msg.reply_to_message.text
+    if not topic:
+        await msg.reply_text("اكتب الموضوع بعد الأمر، مثل: /quiz الخلية وأنواعها")
+        return
+    await typing(context, msg.chat_id)
+    try:
+        answer = await gemini_generate(
+            [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": "اعمل اختبار قصير من 5 أسئلة اختيار من متعدد (أ، ب، ج، د) "
+                            "حسب مستوى طالب، بلغة المستخدم، عن الموضوع التالي. "
+                            "اكتب الأسئلة أولاً ثم الأجوبة الصحيحة في النهاية تحت عنوان 'الأجوبة'. "
+                            "الموضوع:\n\n" + topic[:MAX_TEXT_CHARS]
+                        }
+                    ],
+                }
+            ],
+            max_tokens=2048,
+        )
+    except Exception as e:
+        await msg.reply_text(f"ما كدرت أعمل الأسئلة: {e}")
+        return
+    await msg.reply_text(answer)
+
+
+async def cmd_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    msg = update.message
+    text = " ".join(context.args).strip()
+    if not text and msg.reply_to_message and (msg.reply_to_message.text or "").strip():
+        text = msg.reply_to_message.text.strip()
+    if not text:
+        await msg.reply_text("اكتب: /save الملخص اللي تريد تحفظه — أو رُد على رسالة بـ /save")
+        return
+    nid = save_note(update.effective_user.id, text)
+    await msg.reply_text(f"حفظتها ✅ رقم الملخص #{nid} — شوفها بأمر /notes")
+
+
+async def cmd_notes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    rows = list_notes(update.effective_user.id)
+    if not rows:
+        await update.message.reply_text("ما عندك ملخصات محفوظة بعد. استخدم /save حتى تضيف واحد.")
+        return
+    lines = ["📝 ملخصاتك المحفوظة:"]
+    for nid, text, ts in rows:
+        snippet = text.replace("\n", " ")[:60]
+        lines.append(f"#{nid} — {snippet}")
+    lines.append("لعرض واحد: /shownote رقمه — للحذف: /delnote رقمه")
+    await update.message.reply_text("\n".join(lines)[:3900])
+
+
+async def cmd_shownote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    arg = " ".join(context.args).strip().lstrip("#")
+    if not arg.isdigit():
+        await update.message.reply_text("اكتب: /shownote رقم الملخص")
+        return
+    row = get_note(update.effective_user.id, int(arg))
+    if not row:
+        await update.message.reply_text("ما لكيت هذا الملخص.")
+        return
+    await update.message.reply_text(row[1][:3900])
+
+
+async def cmd_delnote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    arg = " ".join(context.args).strip().lstrip("#")
+    if not arg.isdigit():
+        await update.message.reply_text("اكتب: /delnote رقم الملخص")
+        return
+    ok = delete_note(update.effective_user.id, int(arg))
+    await update.message.reply_text("انحذف ✅" if ok else "ما لكيت هذا الملخص.")
+
+
+async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    args = context.args or []
+    if len(args) < 2:
+        await update.message.reply_text("اكتب: /remind 30m نص — أو /remind 18:30 نص")
+        return
+    due = parse_when(args[0])
+    if due is None:
+        await update.message.reply_text("ما فهمت الوقت. جرب مثل: 30m أو 2h أو 18:30")
+        return
+    text = " ".join(args[1:]).strip()
+    add_reminder(update.effective_chat.id, text, due)
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(due))
+    await update.message.reply_text(f"تم ✅ راح أذكّرك: {when}")
+
+
+async def cmd_reminders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    rows = list_reminders(update.effective_chat.id)
+    if not rows:
+        await update.message.reply_text("ما عندك تذكيرات.")
+        return
+    lines = ["⏰ تذكيراتك:"]
+    for rid, text, due in rows:
+        lines.append(f"#{rid} — {time.strftime('%m-%d %H:%M', time.localtime(due))} — {text[:60]}")
+    await update.message.reply_text("\n".join(lines)[:3900])
+
+
+async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
+    msg = update.message
+    voice = msg.voice or msg.audio
+    if voice is None:
+        return
+    if voice.file_size and voice.file_size > MAX_FILE_MB * 1024 * 1024:
+        await msg.reply_text(f"التسجيل كبير (الحد {MAX_FILE_MB} ميغا).")
+        return
+    await typing(context, msg.chat_id)
+    try:
+        tg_file = await context.bot.get_file(voice.file_id)
+        data = bytes(await tg_file.download_as_bytearray())
+        b64 = base64.b64encode(data).decode("ascii")
+        mime = getattr(voice, "mime_type", None) or "audio/ogg"
+        parts = [
+            {"inlineData": {"mimeType": mime, "data": b64}},
+            {"text": "فرّغ الرسالة الصوتية التالية ثم نفّذ ما فيها أو جاوب سؤالها بلغة المستخدم."},
+        ]
+        answer = await chat_reply(msg.chat_id, parts, "[رسالة صوتية]")
+    except Exception as e:
+        await msg.reply_text(f"ما كدرت أفهم التسجيل: {e}")
+        return
+    await msg.reply_text(answer)
+
+
 async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -490,6 +810,9 @@ async def cmd_sum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
     touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
     msg = update.message
     chat_id = msg.chat_id
     text = " ".join(context.args).strip()
@@ -525,6 +848,9 @@ async def cmd_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
     touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
     msg = update.message
     topic = " ".join(context.args).strip()
     if not topic and msg.reply_to_message and msg.reply_to_message.text:
@@ -572,6 +898,9 @@ async def cmd_img(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
     touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
     msg = update.message
     prompt = " ".join(context.args).strip()
     if not prompt:
@@ -589,6 +918,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
     touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
     msg = update.message
     text = (msg.text or "").strip()
     if not text:
@@ -608,6 +940,9 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
     touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
     msg = update.message
     caption = (msg.caption or "").strip()
     await typing(context, msg.chat_id)
@@ -636,6 +971,9 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not allowed(update):
         return await deny(update)
     touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
     msg = update.message
     doc = msg.document
     if doc is None:
@@ -704,9 +1042,23 @@ async def _health_server() -> None:
     asyncio.create_task(server.serve_forever())
 
 
+async def _reminder_loop(application: Application) -> None:
+    while True:
+        try:
+            for rid, chat_id, text in due_reminders():
+                try:
+                    await application.bot.send_message(chat_id=chat_id, text=f"⏰ تذكير: {text}")
+                finally:
+                    mark_reminder_sent(rid)
+        except Exception:
+            log.exception("reminder loop failed")
+        await asyncio.sleep(30)
+
+
 async def _post_init(application: Application) -> None:
     if not WEBHOOK_URL:
         await _health_server()
+    asyncio.create_task(_reminder_loop(application))
 
 
 def main() -> None:
@@ -725,7 +1077,15 @@ def main() -> None:
     app.add_handler(CommandHandler("sum", cmd_sum))
     app.add_handler(CommandHandler("file", cmd_file))
     app.add_handler(CommandHandler("img", cmd_img))
+    app.add_handler(CommandHandler("quiz", cmd_quiz))
+    app.add_handler(CommandHandler("save", cmd_save))
+    app.add_handler(CommandHandler("notes", cmd_notes))
+    app.add_handler(CommandHandler("shownote", cmd_shownote))
+    app.add_handler(CommandHandler("delnote", cmd_delnote))
+    app.add_handler(CommandHandler("remind", cmd_remind))
+    app.add_handler(CommandHandler("reminders", cmd_reminders))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     if WEBHOOK_URL:
