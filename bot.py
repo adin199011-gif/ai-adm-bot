@@ -945,7 +945,8 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await typing(context, msg.chat_id)
     try:
         answer = await gemini_generate(
-            [
+            get_history(msg.chat_id)
+            + [
                 {
                     "role": "user",
                     "parts": [
@@ -963,6 +964,8 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:
         await msg.reply_text(f"ما كدرت أعمل الأسئلة: {e}")
         return
+    add_history(msg.chat_id, "user", "/quiz " + topic[:200])
+    add_history(msg.chat_id, "model", answer[:2000])
     await msg.reply_text(answer)
 
 
@@ -1100,7 +1103,8 @@ async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await typing(context, update.effective_chat.id)
     try:
         answer = await gemini_generate(
-            [{"role": "user", "parts": [{"text":
+            get_history(update.effective_chat.id)
+            + [{"role": "user", "parts": [{"text":
                 "اعمل خطة مراجعة عملية ومنظمة للطالب حسب المواد والتواريخ التالية. "
                 "قسّمها على الأيام، وحدد لكل يوم ماذا يدرس وكم ساعة، وأضف نصائح قصيرة للمراجعة. "
                 "اكتبها بلغة المستخدم، بشكل واضح ومرتب:\n\n" + details[:MAX_TEXT_CHARS]}]}],
@@ -1109,6 +1113,8 @@ async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:
         await update.message.reply_text(f"ما كدرت أعمل الخطة: {e}")
         return
+    add_history(update.effective_chat.id, "user", "/plan " + details[:200])
+    add_history(update.effective_chat.id, "model", answer[:2000])
     await update.message.reply_text(answer[:3900])
 
 
@@ -1126,7 +1132,8 @@ async def cmd_flashcards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await typing(context, update.effective_chat.id)
     try:
         answer = await gemini_generate(
-            [{"role": "user", "parts": [{"text":
+            get_history(update.effective_chat.id)
+            + [{"role": "user", "parts": [{"text":
                 "اعمل 10 بطاقات مراجعة (سؤال وجواب) قصيرة وواضحة عن الموضوع التالي، "
                 "بلغة المستخدم، بهذا الشكل:\n🃏 س: ...\n✅ ج: ...\n\nالموضوع:\n\n" + topic[:MAX_TEXT_CHARS]}]}],
             max_tokens=2048,
@@ -1134,6 +1141,8 @@ async def cmd_flashcards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     except Exception as e:
         await update.message.reply_text(f"ما كدرت أعمل البطاقات: {e}")
         return
+    add_history(update.effective_chat.id, "user", "/flashcards " + topic[:200])
+    add_history(update.effective_chat.id, "model", answer[:2000])
     await update.message.reply_text(answer[:3900])
 
 
@@ -1152,7 +1161,8 @@ async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await typing(context, msg.chat_id)
     try:
         notes = await gemini_generate(
-            [{"role": "user", "parts": [{"text":
+            get_history(msg.chat_id)
+            + [{"role": "user", "parts": [{"text":
                 "اعمل امتحان تجريبي كامل عن الموضوع التالي، بلغة المستخدم. "
                 "قسمه إلى: أسئلة اختيار من متعدد، أسئلة مقالية قصيرة، ومسائل (إن كانت تناسب الموضوع). "
                 "اكتب الدرجة لكل سؤال، وفي النهاية قسم بعنوان '# نموذج الأجوبة' فيه الحلول. "
@@ -1162,6 +1172,8 @@ async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:
         await msg.reply_text(f"ما كدرت أعمل الامتحان: {e}")
         return
+    add_history(msg.chat_id, "user", "/exam " + topic[:200])
+    add_history(msg.chat_id, "model", notes[:2000])
     path = build_docx(notes)
     try:
         with open(path, "rb") as fh:
@@ -1233,7 +1245,8 @@ async def cmd_sum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     clipped = text[:MAX_TEXT_CHARS]
     try:
         answer = await gemini_generate(
-            [
+            get_history(chat_id)
+            + [
                 {
                     "role": "user",
                     "parts": [
@@ -1272,7 +1285,8 @@ async def cmd_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await typing(context, msg.chat_id)
     try:
         notes = await gemini_generate(
-            [
+            get_history(msg.chat_id)
+            + [
                 {
                     "role": "user",
                     "parts": [
@@ -1289,6 +1303,8 @@ async def cmd_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:
         await msg.reply_text(f"ما كدرت أجيب المحتوى: {e}")
         return
+    add_history(msg.chat_id, "user", "/file " + topic[:200])
+    add_history(msg.chat_id, "model", notes[:2000])
     path = build_docx(notes)
     try:
         with open(path, "rb") as fh:
@@ -1444,7 +1460,8 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     clipped = text[:MAX_TEXT_CHARS]
     try:
         answer = await gemini_generate(
-            [
+            get_history(msg.chat_id)
+            + [
                 {
                     "role": "user",
                     "parts": [
