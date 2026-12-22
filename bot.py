@@ -132,7 +132,7 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • أرسل رسالة صوتية وراح أفهمها وأرد عليك
 • /stats و /users و /chat: إحصائيات ومستخدمين ومحادثات (للمالك)
 
-أرسل ملف PDF أو DOCX أو TXT وراح أسألك: تريد ملخص PDF أو MCQs أو الاثنين معاً ✅
+أرسل ملف PDF أو DOCX أو TXT وراح أسألك: تريد ملخص أو MCQs أو الاثنين — PDF أو Word ✅
 وكذلك صورة صفحة كتاب راح أقراها.
 
 • /plan المواد وتواريخ الامتحانات: خطة مراجعة
@@ -144,7 +144,8 @@ MAIN_MENU = ReplyKeyboardMarkup(
     [
         ["📚 خطة مراجعة", "🃏 بطاقات مراجعة"],
         ["📝 امتحان تجريبي", "📄 ملف Word"],
-        ["🎨 صورة", "❓ المساعدة"],
+        ["📕 ملف PDF", "🎨 صورة"],
+        ["❓ المساعدة"],
     ],
     resize_keyboard=True,
 )
@@ -155,6 +156,7 @@ MENU_HINTS = {
     "📝 امتحان تجريبي": "اكتب: /exam الموضوع — مثال: /exam الفيزياء",
     "📄 ملف Word": "اكتب: /file الموضوع — مثال: /file ملخص الخلية",
     "🎨 صورة": "اكتب: /img وصف الصورة — مثال: /img قطة",
+    "📕 ملف PDF": "اكتب: /pdf الموضوع — مثال: /pdf ملخص الخلية",
 }
 
 PROMPTS = {
@@ -1664,13 +1666,18 @@ def doc_menu_kb() -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton("📕 ملخص PDF", callback_data="d:pdf"),
-                InlineKeyboardButton("🎯 MCQs (Word)", callback_data="d:mcq"),
-            ],
-            [
-                InlineKeyboardButton("📕+🎯 PDF و MCQs", callback_data="d:both"),
                 InlineKeyboardButton("📄 ملخص Word", callback_data="d:word"),
             ],
             [
+                InlineKeyboardButton("🎯 MCQs Word", callback_data="d:mcq"),
+                InlineKeyboardButton("🎯 MCQs PDF", callback_data="d:mcpdf"),
+            ],
+            [
+                InlineKeyboardButton("📕+🎯 الاثنين PDF", callback_data="d:bothpdf"),
+                InlineKeyboardButton("📄+🎯 الاثنين Word", callback_data="d:bothword"),
+            ],
+            [
+                InlineKeyboardButton("📕+📄 ملخص PDF+Word", callback_data="d:nb"),
                 InlineKeyboardButton("💬 ملخص بالشات", callback_data="d:sum"),
             ],
         ]
@@ -1689,18 +1696,30 @@ async def _send_docx(msg, notes: str, filename: str, caption: str) -> None:
             pass
 
 
-async def _send_pdf(msg, notes: str, filename: str = "AI_ADM_Notes.pdf") -> None:
+async def _send_pdf(msg, notes: str, filename: str = "AI_ADM_Notes.pdf", caption: str = "ملخص الملف PDF جاهز 📄") -> None:
     path = await build_pdf(notes)
     try:
         with open(path, "rb") as fh:
-            await msg.reply_document(
-                document=fh, filename=filename, caption="ملخص الملف PDF جاهز 📄"
-            )
+            await msg.reply_document(document=fh, filename=filename, caption=caption)
     finally:
         try:
             os.unlink(path)
         except OSError:
             pass
+
+
+DOC_ACTIONS = {
+    # action: (notes_format, mcq_format)  format: pdf | docx | chat | both | None
+    "pdf": ("pdf", None),
+    "word": ("docx", None),
+    "nb": ("both", None),
+    "sum": ("chat", None),
+    "mcq": (None, "docx"),
+    "mcpdf": (None, "pdf"),
+    "bothpdf": ("pdf", "pdf"),
+    "bothword": ("docx", "docx"),
+    "both": ("pdf", "docx"),
+}
 
 
 async def run_doc_action(msg, action: str) -> None:
@@ -1709,8 +1728,9 @@ async def run_doc_action(msg, action: str) -> None:
     if not text:
         await msg.reply_text("الملف صار قديم — دزه مرة ثانية وأختارلك.")
         return
+    notes_fmt, mcq_fmt = DOC_ACTIONS.get(action, (None, None))
     await msg.reply_text("اشتغل عليه، ثواني...")
-    if action in ("pdf", "word", "both", "sum"):
+    if notes_fmt:
         try:
             notes = await gemini_generate(
                 [{"role": "user", "parts": [{"text": NOTES_FROM_FILE + text}]}],
@@ -1720,23 +1740,38 @@ async def run_doc_action(msg, action: str) -> None:
             await msg.reply_text(f"ما كدرت ألخص الملف: {e}")
             notes = ""
         if notes:
-            if action == "sum":
+            if notes_fmt == "chat":
                 await msg.reply_text(notes[:3900])
-            elif action == "pdf":
-                await _send_pdf(msg, notes)
-            elif action == "word":
-                await _send_docx(msg, notes, "AI_ADM_Notes.docx", "ملاحظاتك جاهزة 📄")
-            elif action == "both":
-                await _send_pdf(msg, notes)
-    if action in ("mcq", "both"):
+            if notes_fmt in ("pdf", "both"):
+                try:
+                    await _send_pdf(msg, notes)
+                except Exception as e:
+                    await msg.reply_text(f"ما كدرت أسوي الـ PDF: {e}")
+            if notes_fmt in ("docx", "both"):
+                try:
+                    await _send_docx(msg, notes, "AI_ADM_Notes.docx", "ملاحظاتك جاهزة 📄")
+                except Exception as e:
+                    await msg.reply_text(f"ما كدرت أسوي ملف Word: {e}")
+    if mcq_fmt:
         try:
             qs = await gemini_generate(
                 [{"role": "user", "parts": [{"text": MCQ_FROM_FILE + text}]}],
                 max_tokens=8000,
             )
-            await _send_docx(msg, qs, "AI_ADM_MCQ.docx", "امتحان الـ MCQ جاهز 📝")
         except Exception as e:
             await msg.reply_text(f"ما كدرت أسوي الـ MCQ: {e}")
+            qs = ""
+        if qs:
+            if mcq_fmt == "pdf":
+                try:
+                    await _send_pdf(msg, qs, "AI_ADM_MCQ.pdf", "امتحان الـ MCQ PDF جاهز 📝")
+                except Exception as e:
+                    await msg.reply_text(f"ما كدرت أسوي PDF للـ MCQ: {e}")
+            else:
+                try:
+                    await _send_docx(msg, qs, "AI_ADM_MCQ.docx", "امتحان الـ MCQ جاهز 📝")
+                except Exception as e:
+                    await msg.reply_text(f"ما كدرت أسوي ملف Word للـ MCQ: {e}")
 
 
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1771,7 +1806,10 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     cap = (msg.caption or "").strip().lower()
     action = None
     if "pdf" in cap:
-        action = "both" if any(k in cap for k in ("mcq", "امتحان", "اختيار")) else "pdf"
+        if any(k in cap for k in ("mcq", "امتحان", "اختيار")):
+            action = "bothpdf"
+        else:
+            action = "pdf"
     elif any(k in cap for k in ("mcq", "امتحان", "اختيار من متعدد")):
         action = "mcq"
     elif any(k in cap for k in ("ملخص", "لخص", "تلخيص")):
