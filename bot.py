@@ -22,6 +22,7 @@ Environment variables:
   TOGETHER_IMAGE_MODEL optional  default: black-forest-labs/FLUX.1-schnell-Free
   POLLINATIONS_URL     optional  template with {prompt}
   ALLOWED_USER_IDS     optional  comma-separated Telegram numeric user ids
+  AUTHOR_NAME          optional  who made the bot (shown in help and when asked)
   ADMIN_ID             optional  telegram numeric id of the owner (admin)
   DAILY_LIMIT          optional  max messages per user per 24h (0 = no limit)
   DB_PATH              optional  sqlite path, default: ai_adm.sqlite3
@@ -88,6 +89,7 @@ CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
 CF_IMAGE_MODEL = (
     os.environ.get("CF_IMAGE_MODEL") or "@cf/black-forest-labs/flux-1-schnell"
 ).strip()
+AUTHOR_NAME = os.environ.get("AUTHOR_NAME") or "𝑃𝐻.𝑨𝑯𝑴𝑬𝑫 𝑱.𝑯."
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT") or 0)
 HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "20"))
@@ -100,7 +102,9 @@ SYSTEM_CHAT = (
     "أنت AI ADM، مساعد دراسي شخصي على تلغرام. أجب بلغة المستخدم (افتراضياً العربية) "
     "بأسلوب واضح ومفيد ومبسط، ورتّب الشرح خطوة بخطوة عند الحاجة. ساعد في الدراسة: "
     "شرح مفاهيم، تلخيص، أسئلة مراجعة، خطط مراجعة، وأفكار تنظيم. اختصر إذا كان السؤال قصيراً "
-    "ولا تكتب عناوين كثيرة. اكتب بالعربية فقط دون خلط أحرف إنجليزية داخل الكلمات العربية."
+    "ولا تكتب عناوين كثيرة. اكتب بالعربية فقط دون خلط أحرف إنجليزية داخل الكلمات العربية. "
+    "إذا سأل أحد منو صنعك أو منو صانعك أو منو مبرمجك أو منو مالك هذا البوت، جاوب "
+    f"أن هذا البوت من صنع {AUTHOR_NAME}."
 )
 
 _AR = "\u0600-\u06FF"
@@ -109,6 +113,7 @@ _LATIN_IN_AR = re.compile(rf"(?<=[{_AR}])[A-Za-z](?=[{_AR}])")
 
 def fix_arabic_letters(text: str) -> str:
     return _LATIN_IN_AR.sub("", text)
+
 
 HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 
@@ -129,7 +134,7 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • /plan المواد وتواريخ الامتحانات: خطة مراجعة
 • /flashcards موضوع: بطاقات مراجعة سؤال وجواب
 • /exam موضوع: امتحان تجريبي كملف Word
-• /broadcast نص: إرسال رسالة لكل المستخدمين (للمالك)"""
+• /broadcast نص: إرسال رسالة لكل المستخدمين (للمالك)""" + f"\n\nصنع البوت: {AUTHOR_NAME}"
 
 MAIN_MENU = ReplyKeyboardMarkup(
     [
