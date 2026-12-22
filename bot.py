@@ -1,7 +1,7 @@
 """AI ADM — a personal Telegram study assistant bot.
 
 Features: chat with an AI model, summarize text or files (PDF/DOCX/TXT),
-create downloadable DOCX study files, generate images, voice notes,
+create downloadable DOCX/PDF study files, generate images, voice notes,
 quizzes, saved notes and reminders.
 
 Text and vision use the Google Gemini API (free tier); images try a chain of
@@ -94,7 +94,7 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT") or 0)
 HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "20"))
 MAX_FILE_MB = 20
-MAX_TEXT_CHARS = 40000
+MAX_TEXT_CHARS = 100000
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
@@ -121,6 +121,7 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • /new: بدء محادثة جديدة (مسح السياق)
 • /sum: أرسله مع نص، أو رُدّ به على رسالة، لتلخيصها
 • /file: مثل /file ملخص قانون العقوبات — يطلعلك ملف Word جاهز
+• /pdf: مثل /pdf خلية نبات — يطلعلك ملف PDF
 • /img: مثل /img رسمة خلية نبات — يولد صورة
 • /id: يعرض رقم حسابك
 • /quiz موضوع: أسئلة اختبار ومراجعة
@@ -130,6 +131,7 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • /stats و /users و /chat: إحصائيات ومستخدمين ومحادثات (للمالك)
 
 وتكدر ترسل ملف PDF أو DOCX أو TXT وراح ألخصه، أو صورة صفحة كتاب وراح أقراها.
+وتكدر تكتب سؤالك مع الملف (بالوصف تحت الملف) وأجاوبك من محتواه.
 
 • /plan المواد وتواريخ الامتحانات: خطة مراجعة
 • /flashcards موضوع: بطاقات مراجعة سؤال وجواب
@@ -802,7 +804,7 @@ async def make_image(prompt: str) -> bytes:
 
 
 # --------------------------------------------------------------------------
-# file text extraction and DOCX creation
+# file text extraction and DOCX/PDF creation
 # --------------------------------------------------------------------------
 
 def extract_text(filename: str, data: bytes) -> str:
@@ -844,6 +846,76 @@ def build_docx(notes: str) -> str:
     fd, path = tempfile.mkstemp(suffix=".docx")
     os.close(fd)
     doc.save(path)
+    return path
+
+
+PDF_FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf"
+PDF_FONT_PATH = "/tmp/Amiri-Regular.ttf"
+
+
+async def _ensure_pdf_font() -> bool:
+    if os.path.exists(PDF_FONT_PATH):
+        return True
+    try:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+            r = await client.get(PDF_FONT_URL)
+        if r.status_code == 200 and r.content:
+            with open(PDF_FONT_PATH, "wb") as fh:
+                fh.write(r.content)
+            return True
+    except Exception:
+        log.warning("pdf font download failed", exc_info=True)
+    return False
+
+
+async def build_pdf(notes: str) -> str:
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import cm
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+
+    ok = await _ensure_pdf_font()
+    if ok:
+        pdfmetrics.registerFont(TTFont("Amiri", PDF_FONT_PATH))
+
+    def shape(s: str) -> str:
+        try:
+            import arabic_reshaper
+            from bidi.algorithm import get_display
+
+            return get_display(arabic_reshaper.reshape(s))
+        except Exception:
+            return s
+
+    font = "Amiri" if ok else "Helvetica"
+    styles = getSampleStyleSheet()
+    heading = ParagraphStyle(
+        "h", parent=styles["Heading2"], fontName=font, alignment=2, fontSize=15, leading=22
+    )
+    body = ParagraphStyle(
+        "b", parent=styles["BodyText"], fontName=font, alignment=2, fontSize=12, leading=20
+    )
+    story = []
+    for raw in notes.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        safe = (
+            shape(line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+            if ok
+            else line
+        )
+        if line.startswith("#"):
+            story.append(Paragraph(safe.lstrip("# ").strip(), heading))
+        else:
+            story.append(Paragraph(safe, body))
+        story.append(Spacer(1, 4))
+    fd, path = tempfile.mkstemp(suffix=".pdf")
+    os.close(fd)
+    doc = SimpleDocTemplate(path, pagesize=A4, rightMargin=2 * cm, leftMargin=2 * cm)
+    doc.build(story or [Spacer(1, 10)])
     return path
 
 
@@ -1318,6 +1390,56 @@ async def cmd_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             pass
 
 
+async def cmd_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
+    msg = update.message
+    topic = " ".join(context.args).strip()
+    if not topic and msg.reply_to_message and msg.reply_to_message.text:
+        topic = msg.reply_to_message.text
+    if not topic:
+        await msg.reply_text("اكتب: /pdf الموضوع — مثال: /pdf ملخص الخلية")
+        return
+    await typing(context, msg.chat_id)
+    try:
+        notes = await gemini_generate(
+            get_history(msg.chat_id)
+            + [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": "اكتب ملاحظات دراسة منظّمة وجاهزة للحفظ عن الموضوع التالي، "
+                            "بلغة المستخدم. استخدم عناوين قصيرة تبدأ بـ # ونقاط مرتبة. الموضوع:\n\n"
+                            + topic[:MAX_TEXT_CHARS]
+                        }
+                    ],
+                }
+            ],
+            max_tokens=4096,
+        )
+    except Exception as e:
+        await msg.reply_text(f"ما كدرت أجيب المحتوى: {e}")
+        return
+    add_history(msg.chat_id, "user", "/pdf " + topic[:200])
+    add_history(msg.chat_id, "model", notes[:2000])
+    path = await build_pdf(notes)
+    try:
+        with open(path, "rb") as fh:
+            await msg.reply_document(
+                document=fh, filename="AI_ADM_Notes.pdf", caption="ملاحظاتك PDF جاهزة 📄"
+            )
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 async def cmd_img(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -1458,6 +1580,8 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await msg.reply_text("الملف ما بيه نص أقراه (يمكن صور ممسوحة).")
         return
     clipped = text[:MAX_TEXT_CHARS]
+    caption = (msg.caption or "").strip()
+    instruction = caption or "لخّص محتوى الملف التالي بلغة المستخدم، بنقاط قصيرة مع الأفكار الرئيسية."
     try:
         answer = await gemini_generate(
             get_history(msg.chat_id)
@@ -1466,8 +1590,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     "role": "user",
                     "parts": [
                         {
-                            "text": "لخّص محتوى الملف التالي بلغة المستخدم، بنقاط قصيرة "
-                            "مع الأفكار الرئيسية:\n\n" + clipped
+                            "text": instruction + "\n\nمحتوى الملف:\n\n" + clipped
                         }
                     ],
                 }
@@ -1477,6 +1600,8 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     except Exception as e:
         await msg.reply_text(f"ما كدرت ألخص الملف: {e}")
         return
+    add_history(msg.chat_id, "user", caption or "[ملف]")
+    add_history(msg.chat_id, "model", answer[:2000])
     await msg.reply_text(answer)
 
 
@@ -1543,6 +1668,7 @@ def main() -> None:
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("sum", cmd_sum))
     app.add_handler(CommandHandler("file", cmd_file))
+    app.add_handler(CommandHandler("pdf", cmd_pdf))
     app.add_handler(CommandHandler("img", cmd_img))
     app.add_handler(CommandHandler("quiz", cmd_quiz))
     app.add_handler(CommandHandler("save", cmd_save))
