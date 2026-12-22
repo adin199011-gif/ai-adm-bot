@@ -5,13 +5,16 @@ create downloadable DOCX study files, generate images, voice notes,
 quizzes, saved notes and reminders.
 
 Text and vision use the Google Gemini API (free tier); images try a chain of
-free image providers (Together, Hugging Face, Gemini, Pollinations).
+free image providers (Cloudflare, Together, Hugging Face, Gemini, Pollinations).
 
 Environment variables:
   TELEGRAM_BOT_TOKEN   required  token from @BotFather
   GEMINI_API_KEY       required  key from https://aistudio.google.com/apikey
   GEMINI_MODEL         optional  default: gemini-3.5-flash-lite
   GEMINI_IMAGE_MODEL   optional  e.g. gemini-3.1-flash-image to use Gemini for images
+  CF_ACCOUNT_ID        optional  Cloudflare account id for Workers AI images
+  CF_API_TOKEN         optional  Cloudflare Workers AI token
+  CF_IMAGE_MODEL       optional  default: @cf/black-forest-labs/flux-1-schnell
   HF_TOKEN             optional  Hugging Face token for FLUX images
   HF_IMAGE_MODEL       optional  default: black-forest-labs/FLUX.1-schnell
   TOGETHER_API_KEY     optional  Together AI key for FLUX images
@@ -76,6 +79,11 @@ HF_IMAGE_MODEL = (os.environ.get("HF_IMAGE_MODEL") or "black-forest-labs/FLUX.1-
 TOGETHER_API_KEY = os.environ.get("TOGETHER_API_KEY", "").strip()
 TOGETHER_IMAGE_MODEL = (
     os.environ.get("TOGETHER_IMAGE_MODEL") or "black-forest-labs/FLUX.1-schnell-Free"
+).strip()
+CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
+CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
+CF_IMAGE_MODEL = (
+    os.environ.get("CF_IMAGE_MODEL") or "@cf/black-forest-labs/flux-1-schnell"
 ).strip()
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT") or 0)
@@ -550,6 +558,27 @@ async def pollinations_image(prompt: str) -> bytes:
     raise GeminiError("خدمة الصور ما رجّعت صورة. جرّب بعد شوية.")
 
 
+async def cf_image(prompt: str) -> bytes:
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/"
+        + CF_IMAGE_MODEL
+    )
+    async with httpx.AsyncClient(timeout=120) as client:
+        r = await client.post(
+            url,
+            headers={"Authorization": "Bearer " + CF_API_TOKEN},
+            json={"prompt": prompt},
+        )
+    if r.status_code != 200:
+        raise GeminiError(f"Cloudflare ({r.status_code}): {r.text[:200]}")
+    data = r.json()
+    try:
+        img = data["result"]["image"]
+    except (KeyError, TypeError):
+        raise GeminiError("Cloudflare ما رجّع صورة.")
+    return base64.b64decode(img)
+
+
 async def hf_image(prompt: str) -> bytes:
     url = "https://router.huggingface.co/hf-inference/models/" + HF_IMAGE_MODEL
     async with httpx.AsyncClient(timeout=180) as client:
@@ -597,6 +626,8 @@ async def together_image(prompt: str) -> bytes:
 
 async def make_image(prompt: str) -> bytes:
     providers = []
+    if CF_ACCOUNT_ID and CF_API_TOKEN:
+        providers.append(("cloudflare", cf_image))
     if TOGETHER_API_KEY:
         providers.append(("together", together_image))
     if HF_TOKEN:
