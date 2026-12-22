@@ -44,10 +44,11 @@ import urllib.parse
 from pathlib import Path
 
 import httpx
-from telegram import ReplyKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -137,6 +138,82 @@ MENU_HINTS = {
     "📄 ملف Word": "اكتب: /file الموضوع — مثال: /file ملخص الخلية",
     "🎨 صورة": "اكتب: /img وصف الصورة — مثال: /img قطة",
 }
+
+PROMPTS = {
+    "plan": "📚 اكتبلي المواد وتواريخ الامتحانات (مثلاً: رياضيات الخميس، كيمياء 20/1)",
+    "flashcards": "🃏 اكتبلي الموضوع اللي تريد بطاقات مراجعة بيه",
+    "exam": "📝 اكتبلي موضوع الامتحان التجريبي",
+    "file": "📄 اكتبلي موضوع الملخص",
+    "img": "🎨 اكتبلي وصف الصورة",
+    "quiz": "🎯 اكتبلي موضوع الاختبار السريع",
+}
+
+PENDING = {}
+
+
+def main_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("📚 خطة مراجعة", callback_data="m:plan"),
+                InlineKeyboardButton("🃏 بطاقات مراجعة", callback_data="m:flashcards"),
+            ],
+            [
+                InlineKeyboardButton("📝 امتحان تجريبي", callback_data="m:exam"),
+                InlineKeyboardButton("📄 ملف Word", callback_data="m:file"),
+            ],
+            [
+                InlineKeyboardButton("🎨 أنشئ صورة", callback_data="m:img"),
+                InlineKeyboardButton("🎯 اختبار سريع", callback_data="m:quiz"),
+            ],
+            [
+                InlineKeyboardButton("📝 ملخصاتي", callback_data="m:notes"),
+                InlineKeyboardButton("⏰ تذكيراتي", callback_data="m:reminders"),
+            ],
+            [InlineKeyboardButton("❓ المساعدة", callback_data="m:help")],
+        ]
+    )
+
+
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if q is None:
+        return
+    await q.answer()
+    data = q.data or ""
+    if not data.startswith("m:"):
+        return
+    action = data[2:]
+    chat_id = q.message.chat_id
+    if action == "help" or action == "menu":
+        await q.message.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
+        return
+    if action == "notes":
+        rows = list_notes(update.effective_user.id)
+        if not rows:
+            await q.message.reply_text("ما عندك ملخصات محفوظة بعد. استخدم /save حتى تضيف واحد.")
+            return
+        lines = ["📝 ملخصاتك المحفوظة:"]
+        for nid, text, ts in rows:
+            snippet = text.replace("\n", " ")[:60]
+            lines.append(f"#{nid} — {snippet}")
+        lines.append("لعرض واحد: /shownote رقمه — للحذف: /delnote رقمه")
+        await q.message.reply_text("\n".join(lines)[:3900])
+        return
+    if action == "reminders":
+        rows = list_reminders(chat_id)
+        if not rows:
+            await q.message.reply_text("ما عندك تذكيرات.")
+            return
+        lines = ["⏰ تذكيراتك:"]
+        for rid, text, due in rows:
+            lines.append(f"#{rid} — {time.strftime('%m-%d %H:%M', time.localtime(due))} — {text[:60]}")
+        await q.message.reply_text("\n".join(lines)[:3900])
+        return
+    if action in PROMPTS:
+        PENDING[chat_id] = action
+        await q.message.reply_text(PROMPTS[action])
+        return
 
 
 # --------------------------------------------------------------------------
@@ -759,14 +836,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
     touch_user(update)
-    await update.message.reply_text(HELP_TEXT, reply_markup=MAIN_MENU)
+    await update.message.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
     touch_user(update)
-    await update.message.reply_text(HELP_TEXT, reply_markup=MAIN_MENU)
+    await update.message.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1199,11 +1276,25 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (msg.text or "").strip()
     if not text:
         return
+    pending = PENDING.pop(msg.chat_id, None)
+    if pending:
+        context.args = text.split()
+        handler = {
+            "plan": cmd_plan,
+            "flashcards": cmd_flashcards,
+            "exam": cmd_exam,
+            "file": cmd_file,
+            "img": cmd_img,
+            "quiz": cmd_quiz,
+        }.get(pending)
+        if handler:
+            await handler(update, context)
+            return
     if text in MENU_HINTS:
-        await msg.reply_text(MENU_HINTS[text], reply_markup=MAIN_MENU)
+        await msg.reply_text(MENU_HINTS[text])
         return
     if text == "❓ المساعدة":
-        await msg.reply_text(HELP_TEXT, reply_markup=MAIN_MENU)
+        await msg.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
         return
     await typing(context, msg.chat_id)
     if is_image_request(text):
@@ -1356,6 +1447,7 @@ def main() -> None:
     if not GEMINI_API_KEY:
         raise SystemExit("GEMINI_API_KEY is not set")
     app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
+    app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("id", cmd_id))
