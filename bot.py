@@ -1871,6 +1871,7 @@ def _docx_blocks(data: bytes) -> list:
 
     doc = Document(io.BytesIO(data))
     blocks: list = []
+    last_text = ""
     for child in doc.element.body.iterchildren():
         if child.tag == qn("w:p"):
             para = Paragraph(child, doc)
@@ -1892,8 +1893,9 @@ def _docx_blocks(data: bytes) -> list:
                     blocks.append(("h3", text))
                 else:
                     blocks.append(("p", text))
+                last_text = text
             for blob in imgs:
-                blocks.append(("img", blob))
+                blocks.append(("img", (blob, last_text if len(last_text) <= 90 else "")))
         elif child.tag == qn("w:tbl"):
             tbl = Table(child, doc)
             rows = [[c.text.strip() for c in r.cells] for r in tbl.rows]
@@ -1943,6 +1945,7 @@ def _pdf_blocks(data: bytes) -> list:
 
     reader = PdfReader(io.BytesIO(data))
     blocks: list = []
+    last_text = ""
     for page in reader.pages:
         text = (page.extract_text() or "").strip()
         for line in text.splitlines():
@@ -1953,8 +1956,9 @@ def _pdf_blocks(data: bytes) -> list:
                 blocks.append(("h2", line))
             else:
                 blocks.append(("p", line))
+            last_text = line
         for blob in _pdf_page_images(page):
-            blocks.append(("img", blob))
+            blocks.append(("img", (blob, last_text if len(last_text) <= 90 else "")))
     return blocks
 
 
@@ -1970,14 +1974,46 @@ def extract_doc_blocks(filename: str, data: bytes) -> list:
     except Exception:
         log.warning("rich blocks failed", exc_info=True)
         return []
-    total_img = sum(len(b[1]) for b in blocks if b[0] == "img")
+    total_img = sum(len(b[1][0]) for b in blocks if b[0] == "img")
     if total_img > 15 * 1024 * 1024:
         blocks = [b for b in blocks if b[0] != "img"]
     return blocks
 
 
 def images_blocks(chat_id: int) -> list:
-    return [b for b in RICH_CACHE.get(chat_id, []) if b[0] == "img"]
+    return [(b[0], b[1][0]) for b in RICH_CACHE.get(chat_id, []) if b[0] == "img"]
+
+
+def parse_img_markers(notes: str, img_blocks: list) -> list:
+    blocks: list = []
+    used = set()
+    for line in notes.splitlines():
+        if not line.strip():
+            continue
+        parts = re.split(r"\[\[IMG:(\d+)\]\]", line)
+        for idx, part in enumerate(parts):
+            if idx % 2 == 0:
+                t = part.strip()
+                if not t:
+                    continue
+                if t.startswith("##"):
+                    blocks.append(("h2", t.lstrip("#").strip()))
+                elif t.startswith("#"):
+                    blocks.append(("h1", t.lstrip("#").strip()))
+                else:
+                    blocks.append(("p", t))
+            else:
+                try:
+                    n = int(part)
+                except ValueError:
+                    continue
+                if 1 <= n <= len(img_blocks):
+                    used.add(n)
+                    blocks.append(("img", img_blocks[n - 1][1]))
+    for i, b in enumerate(img_blocks, 1):
+        if i not in used:
+            blocks.append(("img", b[1]))
+    return blocks
 
 
 def build_rich_docx(blocks: list) -> str:
@@ -2009,11 +2045,12 @@ def build_rich_docx(blocks: list) -> str:
             para = doc.add_paragraph(str(val))
             para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.RIGHT
         elif kind == "img":
+            blob, _cap = (val if isinstance(val, tuple) else (val, ""))
             fd, tmp = tempfile.mkstemp(suffix=".png")
             os.close(fd)
             try:
                 with open(tmp, "wb") as fh:
-                    fh.write(val)
+                    fh.write(blob)
                 doc.add_picture(tmp, width=Cm(15.5))
                 doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
             except Exception:
@@ -2087,21 +2124,26 @@ async def build_rich_pdf(blocks: list) -> str:
     cell = ParagraphStyle("c", parent=styles["BodyText"], fontName=font, alignment=1,
                           fontSize=10, leading=15)
     cell_head = ParagraphStyle("ch", parent=cell, textColor=colors.HexColor("#FFFFFF"))
+    capst = ParagraphStyle("cap", parent=styles["BodyText"], fontName=font, alignment=2,
+                           fontSize=9, leading=14, textColor=colors.HexColor("#666666"))
     story = []
     for kind, val in blocks:
         if kind in ("h1", "h2", "h3", "p"):
             story.append(Paragraph(shape(esc(str(val))) if ok else str(val), st[kind]))
             story.append(Spacer(1, 3 if kind == "p" else 6))
         elif kind == "img":
+            blob, cap = (val if isinstance(val, tuple) else (val, ""))
             try:
-                reader = ImageReader(io.BytesIO(val))
+                reader = ImageReader(io.BytesIO(blob))
                 iw, ih = reader.getSize()
                 w = 16 * cm
                 h = w * ih / iw if iw else 9 * cm
                 if h > 20 * cm:
                     h = 20 * cm
                     w = h * iw / ih
-                story.append(RLImage(ImageReader(io.BytesIO(val)), width=w, height=h))
+                story.append(RLImage(ImageReader(io.BytesIO(blob)), width=w, height=h))
+                if cap:
+                    story.append(Paragraph(shape(esc(str(cap))) if ok else str(cap), capst))
                 story.append(Spacer(1, 8))
             except Exception:
                 pass
@@ -2241,25 +2283,29 @@ async def run_doc_action(msg, action: str) -> None:
     lang_str = LANG_STR.get(lang, LANG_STR["ar"])
     if action == "richai":
         await _set_menu_text(msg, f"⏳ أحسّن النص مع الصور ({LANG_NAMES.get(lang, 'العربية')})...")
+        imgs = [b for b in RICH_CACHE.get(chat_id, []) if b[0] == "img"]
+        img_list = "\n".join(
+            f"IMG:{i} — {(b[1][1] or 'صورة توضيحية').strip()[:120]}"
+            for i, b in enumerate(imgs, 1)
+        )
+        prompt = NOTES_FROM_FILE.format(lang=lang_str) + text
+        if img_list:
+            prompt += (
+                "\n\nالصور المتوفرة من الملف الأصلي (خذها منه ولا تسأل عن توليد صور):\n"
+                + img_list
+                + "\nضع علامة [[IMG:n]] في السطر المناسب من الملخص مباشرة بعد الفقرة أو العنوان "
+                "الذي تشرحه كل صورة، ولا تترك أي صورة بلا مكان ولا تجمع الصور في النهاية، "
+                "ولا تضف قسم باسم صور."
+            )
         try:
             notes = await gemini_generate(
-                [{"role": "user", "parts": [{"text": NOTES_FROM_FILE.format(lang=lang_str) + text}]}],
+                [{"role": "user", "parts": [{"text": prompt}]}],
                 max_tokens=6000,
             )
         except Exception as e:
             await msg.reply_text(f"ما كدرت أحسّن النص: {e}")
             return
-        blocks: list = []
-        for l in notes.splitlines():
-            if not l.strip():
-                continue
-            if l.startswith("##"):
-                blocks.append(("h2", l.lstrip("#").strip()))
-            elif l.startswith("#"):
-                blocks.append(("h1", l.lstrip("#").strip()))
-            else:
-                blocks.append(("p", l.strip()))
-        blocks += images_blocks(chat_id)
+        blocks = parse_img_markers(notes, imgs)
         try:
             path = build_rich_docx(blocks)
             try:
