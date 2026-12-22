@@ -104,7 +104,9 @@ SYSTEM_CHAT = (
     "شرح مفاهيم، تلخيص، أسئلة مراجعة، خطط مراجعة، وأفكار تنظيم. اختصر إذا كان السؤال قصيراً "
     "ولا تكتب عناوين كثيرة. اكتب بالعربية فقط دون خلط أحرف إنجليزية داخل الكلمات العربية. "
     "إذا سأل أحد منو صنعك أو منو صانعك أو منو مبرمجك أو منو مالك هذا البوت، جاوب "
-    f"أن هذا البوت من صنع {AUTHOR_NAME}."
+    f"أن هذا البوت من صنع {AUTHOR_NAME}. "
+    "إذا طلب المستخدم إنشاء ملف Word أو PDF أو امتحان، ذكّره يستخدم الأوامر: "
+    "/file لملف Word و /pdf لملف PDF و /exam لامتحان Word، أو أزرار القائمة."
 )
 
 _AR = "\u0600-\u06FF"
@@ -160,6 +162,7 @@ PROMPTS = {
     "flashcards": "🃏 اكتبلي الموضوع اللي تريد بطاقات مراجعة بيه",
     "exam": "📝 اكتبلي موضوع الامتحان التجريبي",
     "file": "📄 اكتبلي موضوع الملخص",
+    "pdf": "📕 اكتبلي موضوع الملخص اللي تريده PDF",
     "img": "🎨 اكتبلي وصف الصورة",
     "quiz": "🎯 اكتبلي موضوع الاختبار السريع",
 }
@@ -179,14 +182,17 @@ def main_menu_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("📄 ملف Word", callback_data="m:file"),
             ],
             [
+                InlineKeyboardButton("📕 ملف PDF", callback_data="m:pdf"),
                 InlineKeyboardButton("🎨 أنشئ صورة", callback_data="m:img"),
-                InlineKeyboardButton("🎯 اختبار سريع", callback_data="m:quiz"),
             ],
             [
+                InlineKeyboardButton("🎯 اختبار سريع", callback_data="m:quiz"),
                 InlineKeyboardButton("📝 ملخصاتي", callback_data="m:notes"),
-                InlineKeyboardButton("⏰ تذكيراتي", callback_data="m:reminders"),
             ],
-            [InlineKeyboardButton("❓ المساعدة", callback_data="m:help")],
+            [
+                InlineKeyboardButton("⏰ تذكيراتي", callback_data="m:reminders"),
+                InlineKeyboardButton("❓ المساعدة", callback_data="m:help"),
+            ],
         ]
     )
 
@@ -1479,6 +1485,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "flashcards": cmd_flashcards,
             "exam": cmd_exam,
             "file": cmd_file,
+            "pdf": cmd_pdf,
             "img": cmd_img,
             "quiz": cmd_quiz,
         }.get(pending)
@@ -1490,6 +1497,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if text == "❓ المساعدة":
         await msg.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
+        return
+    low = text.lower()
+    if "pdf" in low and any(
+        k in text
+        for k in ("ملخص", "ملف", "سوي", "سويلي", "اعمل", "اعملي", "اريد", "أريد", "طلع", "حول")
+    ):
+        context.args = text.split()
+        await cmd_pdf(update, context)
         return
     await typing(context, msg.chat_id)
     if is_image_request(text):
@@ -1528,6 +1543,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "flashcards": "اعمل بطاقات مراجعة من محتوى هذه الصورة.",
             "exam": "اعمل امتحان تجريبي من محتوى هذه الصورة.",
             "file": "لخص محتوى هذه الصورة كملاحظات دراسة.",
+            "pdf": "لخص محتوى هذه الصورة كملاحظات دراسة.",
             "quiz": "اعمل اختبار سريع من محتوى هذه الصورة.",
             "img": "حوّل هذه الصورة إلى وصف مناسب.",
         }.get(pending, "")
