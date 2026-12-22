@@ -669,6 +669,19 @@ async def deny(update: Update) -> None:
         )
 
 
+def is_image_request(text: str) -> bool:
+    t = (text or "").lower()
+    keys = (
+        "ارسم", "رسمة", "سوي صورة", "سويلي صورة", "سو صورة", "سولي صورة",
+        "اعمل صورة", "اعملي صورة", "اعمللي صورة", "صمم صورة", "صمملي صورة", "صمم لي صورة",
+        "ولد صورة", "ولّد صورة", "صور لي", "صورلي", "اعطني صورة", "عطني صورة",
+        "اريد صورة", "أريد صورة", "ابي صورة", "أبي صورة", "ابغا صورة", "ابغى صورة",
+        "draw", "generate an image", "generate image", "create an image", "create image",
+        "make an image", "make image", "image of", "picture of", "paint",
+    )
+    return any(k in t for k in keys)
+
+
 async def typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
     try:
         await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
@@ -1003,6 +1016,15 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not text:
         return
     await typing(context, msg.chat_id)
+    if is_image_request(text):
+        try:
+            data = await make_image(text)
+            await msg.reply_photo(photo=data, caption=f"🎨 {text[:200]}")
+            add_history(msg.chat_id, "user", text[:2000])
+            add_history(msg.chat_id, "model", "[صورة مولّدة]")
+        except Exception as e:
+            await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
+        return
     try:
         answer = await chat_reply(
             msg.chat_id, [{"text": text}], text[:2000]
