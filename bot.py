@@ -54,7 +54,7 @@ log = logging.getLogger("ai-adm")
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
 GEMINI_IMAGE_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "").strip()
 POLLINATIONS_URL = os.environ.get(
     "POLLINATIONS_URL", "https://image.pollinations.ai/prompt/{prompt}"
@@ -447,12 +447,20 @@ async def gemini_generate(
     }
     if system:
         body["systemInstruction"] = {"parts": [{"text": system}]}
-    async with httpx.AsyncClient(timeout=180) as client:
-        r = await client.post(
-            url,
-            headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
-            json=body,
-        )
+    r = None
+    for attempt in range(3):
+        async with httpx.AsyncClient(timeout=180) as client:
+            r = await client.post(
+                url,
+                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                json=body,
+            )
+        if r.status_code in (500, 502, 503, 504):
+            if attempt < 2:
+                await asyncio.sleep(2 * (attempt + 1))
+                continue
+            raise GeminiError("الموديل عليه ازدحام هسه، جرّب بعد دقيقة.")
+        break
     if r.status_code == 429:
         raise GeminiError("الحصة المجانية اليومية خلصت أو صار ازدحام. جرّب بعد شوية.")
     if r.status_code != 200:
