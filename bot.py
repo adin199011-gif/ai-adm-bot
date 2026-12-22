@@ -833,13 +833,19 @@ def extract_text(filename: str, data: bytes) -> str:
     return data.decode("utf-8", errors="ignore").strip()
 
 
+def clean_markdown(line: str) -> str:
+    line = line.replace("**", "").replace("__", "").replace("`", "")
+    line = re.sub(r"^\s*[*\-]\s+", "• ", line)
+    return line.rstrip()
+
+
 def build_docx(notes: str) -> str:
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH
 
     doc = Document()
     for raw in notes.splitlines():
-        line = raw.rstrip()
+        line = clean_markdown(raw)
         if not line.strip():
             continue
         if line.startswith("#"):
@@ -905,7 +911,7 @@ async def build_pdf(notes: str) -> str:
     )
     story = []
     for raw in notes.splitlines():
-        line = raw.strip()
+        line = clean_markdown(raw).strip()
         if not line:
             continue
         safe = (
@@ -1244,7 +1250,9 @@ async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "اعمل امتحان تجريبي كامل عن الموضوع التالي، بلغة المستخدم. "
                 "قسمه إلى: أسئلة اختيار من متعدد، أسئلة مقالية قصيرة، ومسائل (إن كانت تناسب الموضوع). "
                 "اكتب الدرجة لكل سؤال، وفي النهاية قسم بعنوان '# نموذج الأجوبة' فيه الحلول. "
-                "استخدم عناوين تبدأ بـ # ونقاط مرتبة. الموضوع:\n\n" + topic[:MAX_TEXT_CHARS]}]}],
+                "استخدم عناوين تبدأ بـ # ونقاط مرتبة بدون أي تنسيق ماركداون (بدون **)، "
+                "وبدون أي حديث عن الملفات أو تعليمات نسخ ولصق. الموضوع:\n\n"
+                + topic[:MAX_TEXT_CHARS]}]}],
             max_tokens=4096,
         )
     except Exception as e:
@@ -1372,7 +1380,8 @@ async def cmd_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                         {
                             "text": "اكتب ملاحظات دراسة منظّمة وجاهزة للحفظ عن الموضوع التالي، "
                             "بلغة المستخدم (عربي إن كان عربياً). استخدم عناوين قصيرة تبدأ بـ # "
-                            "ونقاط مرتبة. الموضوع:\n\n" + topic[:MAX_TEXT_CHARS]
+                            "ونقاط تبدأ بـ - بدون أي تنسيق ماركداون (بدون **)، وبدون أي حديث "
+                            "عن الملفات أو تعليمات نسخ ولصق. الموضوع:\n\n" + topic[:MAX_TEXT_CHARS]
                         }
                     ],
                 }
@@ -1421,7 +1430,9 @@ async def cmd_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     "parts": [
                         {
                             "text": "اكتب ملاحظات دراسة منظّمة وجاهزة للحفظ عن الموضوع التالي، "
-                            "بلغة المستخدم. استخدم عناوين قصيرة تبدأ بـ # ونقاط مرتبة. الموضوع:\n\n"
+                            "بلغة المستخدم. استخدم عناوين قصيرة تبدأ بـ # ونقاط تبدأ بـ - بدون "
+                            "أي تنسيق ماركداون (بدون **)، وبدون أي حديث عن PDF أو الملفات أو "
+                            "تعليمات نسخ ولصق. الموضوع:\n\n"
                             + topic[:MAX_TEXT_CHARS]
                         }
                     ],
