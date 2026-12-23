@@ -118,7 +118,7 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • /file: مثل /file ملخص قانون العقوبات — يطلعلك ملف Word جاهز
 • /pdf: مثل /pdf خلية نبات — يطلعلك ملف PDF
 • /img: مثل /img رسمة خلية نبات — يولد صورة
-• /model: اختيار النموذج (تلقائي / Gemini / Groq)
+• /model: اختيار النموذج (تلقائي / Gemini / Groq / Cloudflare)
 • /id: يعرض رقم حسابك
 • /quiz موضوع: اختبار تفاعلي بالأزرار — تصحيح فوري ودرجة
 • /save نص (أو رُدّ على رسالة): يحفظ ملخص؛ /notes يعرض ملخصاتك
@@ -168,9 +168,10 @@ PROMPTS = {
 PENDING = {}
 
 MODEL_NAMES = {
-    "auto": "تلقائي (Gemini أول، ثم Groq)",
+    "auto": "تلقائي (Gemini أول، ثم Groq ثم Cloudflare)",
     "gemini": "Gemini فقط",
     "groq": "Groq فقط",
+    "cloudflare": "Cloudflare فقط (llama-3.3-70b)",
 }
 
 LETTERS = {"أ": 0, "ا": 0, "ب": 1, "ج": 2, "د": 3, "A": 0, "B": 1, "C": 2, "D": 3}
@@ -249,7 +250,7 @@ async def send_quiz_question(context: ContextTypes.DEFAULT_TYPE, chat_id: int, s
 
 def model_kb(current: str) -> InlineKeyboardMarkup:
     rows = []
-    for key in ("auto", "gemini", "groq"):
+    for key in ("auto", "gemini", "groq", "cloudflare"):
         label = ("✅ " if current == key else "") + MODEL_NAMES[key]
         rows.append([InlineKeyboardButton(label, callback_data="m:mod_" + key)])
     return InlineKeyboardMarkup(rows)
@@ -965,6 +966,14 @@ async def gemini_generate(
             return await _any_backup_generate(contents, system, max_tokens)
         except Exception as e:
             log.warning("chosen provider failed, trying gemini: %s", e)
+            return await _gemini_call(
+                contents, system=system, max_tokens=max_tokens, model=model
+            )
+    if pref == "cloudflare":
+        try:
+            return await _cf_generate(contents, system, max_tokens)
+        except Exception as e:
+            log.warning("chosen provider cloudflare failed, trying gemini: %s", e)
             return await _gemini_call(
                 contents, system=system, max_tokens=max_tokens, model=model
             )
