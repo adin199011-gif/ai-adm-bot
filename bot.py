@@ -121,10 +121,13 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • /model: اختيار النموذج (تلقائي / Gemini / Groq / Cloudflare)
 • /id: يعرض رقم حسابك
 • /quiz موضوع: اختبار تفاعلي بالأزرار — تصحيح فوري ودرجة
+• /progress: تقدمك في الاختبارات ونقاط الضعف
+• /say نص: يرد عليك برسالة صوتية
+• /translate نص: ترجمة (أو /translate en نص)
 • /save نص (أو رُدّ على رسالة): يحفظ ملخص؛ /notes يعرض ملخصاتك
 • /remind 30m نص: تذكير؛ /reminders يعرض تذكيراتك
 • أرسل رسالة صوتية وراح أفهمها وأرد عليك
-• /stats و /users و /chat: إحصائيات ومستخدمين ومحادثات (للمالك)
+• /stats و /users و /chat و /logs و /topics (للمالك)
 
 أرسل ملف PDF أو DOCX أو TXT، أو دز رابط (PDF أو صفحة)، وراح أسألك:
 تريد ملخص أو MCQs أو الاثنين — PDF أو Word،
@@ -306,6 +309,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         correct = oi == qq.get("ans")
         if correct:
             st["score"] += 1
+        else:
+            try:
+                st.setdefault("wrong", []).append(qq)
+            except Exception:
+                pass
         try:
             await q.message.edit_reply_markup(reply_markup=None)
         except Exception:
@@ -321,6 +329,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if st["i"] < len(st["qs"]):
             await send_quiz_question(context, chat_id, st)
         else:
+            try:
+                uid = update.effective_user.id if update.effective_user else chat_id
+                add_result(uid, st.get("topic") or "عام", st["score"], len(st["qs"]))
+            except Exception:
+                log.exception("save result failed")
             await q.message.reply_text(
                 f"🏁 خلص الاختبار — نتيجتك {st['score']} من {len(st['qs'])}"
             )
@@ -778,6 +791,175 @@ def load_doc_state(chat_id: int):
     return row[0], blocks, row[2] or "ar"
 
 
+# --- progress, topics, error log -----------------------------------------
+
+
+def _analytics_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS results ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, topic TEXT, "
+        "score INTEGER NOT NULL, total INTEGER NOT NULL, ts REAL NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS errors ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, where TEXT, text TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS topics ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, kind TEXT, text TEXT)"
+    )
+
+
+def add_result(user_id: int, topic: str, score: int, total: int) -> None:
+    conn = _db()
+    try:
+        _analytics_db(conn)
+        conn.execute(
+            "INSERT INTO results (user_id, topic, score, total, ts) VALUES (?, ?, ?, ?, ?)",
+            (user_id, (topic or "عام")[:120], score, max(total, 1), time.time()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def progress_text(user_id: int) -> str:
+    conn = _db()
+    try:
+        _analytics_db(conn)
+        rows = conn.execute(
+            "SELECT topic, score, total, ts FROM results WHERE user_id = ? ORDER BY ts DESC LIMIT 200",
+            (user_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        return (
+            "📊 ما عندك نتائج بعد.\n"
+            "جرب /quiz موضوع (اختبار بالأزرار) وبعدها نعرضلك تقدمك ونقاط ضعفك."
+        )
+    total_q = sum(r[2] for r in rows)
+    total_ok = sum(r[1] for r in rows)
+    avg = round(total_ok * 100 / max(total_q, 1))
+    per: dict[str, list[int]] = {}
+    for topic, score, total, ts in rows:
+        p = per.setdefault(topic, [0, 0])
+        p[0] += score
+        p[1] += total
+    lines = [
+        f"📊 تقدمك: {len(rows)} اختبار — {total_ok} صح من {total_q} ({avg}%)",
+        "",
+        "آخر النتائج:",
+    ]
+    for topic, score, total, ts in rows[:5]:
+        when = time.strftime("%m-%d", time.localtime(ts))
+        lines.append(f"• {topic} — {score}/{total} ({when})")
+    weak = []
+    strong = []
+    for topic, (ok, tot) in per.items():
+        pct = ok * 100 / max(tot, 1)
+        if pct < 60:
+            weak.append((topic, round(pct)))
+        elif pct >= 80:
+            strong.append((topic, round(pct)))
+    if weak:
+        weak.sort(key=lambda x: x[1])
+        lines.append("")
+        lines.append("⚠️ مواضيع تحتاج مراجعة:")
+        for topic, pct in weak[:6]:
+            lines.append(f"• {topic} — {pct}%")
+        lines.append(f"جرب: /quiz {weak[0][0]}")
+    if strong:
+        strong.sort(key=lambda x: -x[1])
+        lines.append("")
+        lines.append("💪 نقاط قوية: " + "، ".join(f"{t} ({p}%)" for t, p in strong[:4]))
+    return "\n".join(lines)[:3900]
+
+
+def record_error(where: str, text: str) -> None:
+    try:
+        conn = _db()
+        try:
+            _analytics_db(conn)
+            conn.execute(
+                "INSERT INTO errors (ts, where, text) VALUES (?, ?, ?)",
+                (time.time(), (where or "")[:60], (str(text) or "")[:500]),
+            )
+            conn.execute(
+                "DELETE FROM errors WHERE id NOT IN (SELECT id FROM errors ORDER BY id DESC LIMIT 200)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        log.exception("record_error failed")
+
+
+def errors_text() -> str:
+    conn = _db()
+    try:
+        _analytics_db(conn)
+        rows = conn.execute(
+            "SELECT ts, where, text FROM errors ORDER BY id DESC LIMIT 15"
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        return "✅ ما أكو أخطاء مسجلة."
+    lines = ["🧾 آخر الأخطاء:"]
+    for ts, where, text in rows:
+        when = time.strftime("%m-%d %H:%M", time.localtime(ts))
+        lines.append(f"• {when} [{where}] {text[:180]}")
+    return "\n".join(lines)[:3900]
+
+
+def add_topic(kind: str, text: str) -> None:
+    if not text:
+        return
+    try:
+        conn = _db()
+        try:
+            _analytics_db(conn)
+            conn.execute(
+                "INSERT INTO topics (ts, kind, text) VALUES (?, ?, ?)",
+                (time.time(), kind, text.strip()[:120]),
+            )
+            conn.execute(
+                "DELETE FROM topics WHERE id NOT IN (SELECT id FROM topics ORDER BY id DESC LIMIT 2000)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        log.exception("add_topic failed")
+
+
+def topics_text() -> str:
+    conn = _db()
+    try:
+        _analytics_db(conn)
+        rows = conn.execute("SELECT kind, text FROM topics ORDER BY id DESC LIMIT 500").fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        return "ما أكو طلبات مسجلة بعد."
+    counts: dict[str, int] = {}
+    kinds: dict[str, int] = {}
+    for kind, text in rows:
+        key = re.sub(r"\s+", " ", (text or "").strip().lower())
+        if not key:
+            continue
+        counts[key] = counts.get(key, 0) + 1
+        kinds[kind] = kinds.get(kind, 0) + 1
+    top = sorted(counts.items(), key=lambda x: -x[1])[:15]
+    lines = ["🔥 أكثر المواضيع المطلوبة:"]
+    for t, c in top:
+        lines.append(f"• {t} — {c}")
+    lines.append("")
+    lines.append("حسب النوع: " + "، ".join(f"{k}: {v}" for k, v in kinds.items()))
+    return "\n".join(lines)[:3900]
+
+
 def parse_when(token: str):
     token = token.lower().strip()
     try:
@@ -1225,6 +1407,46 @@ async def make_image(prompt: str) -> bytes:
             last_error = e
             log.warning("image provider %s failed: %s", name, e)
     raise GeminiError(f"كل خدمات الصور مشغولة هسه، جرّب بعد شوية. {last_error}".strip())
+
+
+# --------------------------------------------------------------------------
+# text to speech (voice out)
+# --------------------------------------------------------------------------
+
+TTS_LANGS = {"ar", "en", "fr", "tr", "de", "es", "ru", "fa", "id", "ur"}
+
+
+async def tts_mp3(text: str, lang: str = "ar") -> bytes:
+    """Free Google Translate voice: short chunks joined into one mp3."""
+    chunks: list[str] = []
+    cur = ""
+    for word in (text or "").split():
+        if len(cur) + len(word) + 1 > 170:
+            chunks.append(cur)
+            cur = word
+        else:
+            cur = (cur + " " + word).strip()
+    if cur:
+        chunks.append(cur)
+    chunks = chunks[:6]
+    if not chunks:
+        raise GeminiError("ما أكو نص")
+    out = b""
+    async with httpx.AsyncClient(timeout=60) as client:
+        for part in chunks:
+            url = (
+                "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl="
+                + lang
+                + "&q="
+                + urllib.parse.quote(part[:200])
+            )
+            r = await client.get(
+                url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+            )
+            if r.status_code != 200 or not r.content:
+                raise GeminiError(f"خدمة الصوت ردّت ({r.status_code})")
+            out += r.content
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -1722,6 +1944,96 @@ async def cmd_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(chat_log_text(" ".join(context.args)))
 
 
+async def cmd_progress(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    uid = update.effective_user.id
+    await update.message.reply_text(progress_text(uid))
+
+
+async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        await update.message.reply_text("هذا الأمر للمالك فقط.")
+        return
+    await update.message.reply_text(errors_text())
+
+
+async def cmd_topics(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        await update.message.reply_text("هذا الأمر للمالك فقط.")
+        return
+    await update.message.reply_text(topics_text())
+
+
+async def cmd_say(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    msg = update.message
+    text = " ".join(context.args).strip()
+    if not text and msg.reply_to_message and msg.reply_to_message.text:
+        text = msg.reply_to_message.text.strip()
+    if not text:
+        await msg.reply_text("اكتب: /say النص اللي تريد أسمعه بصوت — أو رُد على رسالة بـ /say")
+        return
+    await typing(context, msg.chat_id)
+    lang = "ar" if re.search(r"[\u0600-\u06FF]", text) else "en"
+    try:
+        audio = await tts_mp3(text, lang)
+        try:
+            await msg.reply_voice(voice=audio, caption=text[:200])
+        except Exception:
+            await msg.reply_audio(audio=audio, title="AI ADM", caption=text[:200])
+    except Exception as e:
+        await msg.reply_text(f"ما كدرت أسوي رسالة صوتية: {e}")
+
+
+async def cmd_translate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    msg = update.message
+    args = list(context.args or [])
+    target = ""
+    if args and args[0].lower() in {"ar", "en", "fr", "tr", "de", "es", "ru"}:
+        target = args.pop(0).lower()
+    text = " ".join(args).strip()
+    if not text and msg.reply_to_message and msg.reply_to_message.text:
+        text = msg.reply_to_message.text.strip()
+    if not text:
+        await msg.reply_text("اكتب: /translate النص — أو /translate en النص — أو رُد على رسالة")
+        return
+    if not target:
+        target = "en" if re.search(r"[\u0600-\u06FF]", text) else "ar"
+    names = {
+        "ar": "العربية", "en": "الإنجليزية", "fr": "الفرنسية", "tr": "التركية",
+        "de": "الألمانية", "es": "الإسبانية", "ru": "الروسية",
+    }
+    await typing(context, msg.chat_id)
+    try:
+        out = await gemini_generate(
+            [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": f"ترجم النص التالي إلى {names.get(target, target)} بدقة، "
+                            "وأخرج الترجمة فقط بدون شرح ولا تكرار للنص الأصلي:\n\n"
+                            + text[:MAX_TEXT_CHARS]
+                        }
+                    ],
+                }
+            ],
+            max_tokens=2048,
+            chat_id=msg.chat_id,
+        )
+    except Exception as e:
+        await msg.reply_text(f"ما كدرت أترجم: {e}")
+        return
+    await msg.reply_text(out[:3900])
+
+
 async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -1744,15 +2056,17 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             chat_id=msg.chat_id,
         )
     except Exception as e:
+        record_error("quiz", str(e))
         await msg.reply_text(f"ما كدرت أعمل الأسئلة: {e}")
         return
     qs = parse_quiz(raw)
     add_history(msg.chat_id, "user", "/quiz " + topic[:200])
     add_history(msg.chat_id, "model", raw[:2000])
+    add_topic("quiz", topic)
     if len(qs) < 2:
         await msg.reply_text(raw[:3900])
         return
-    QUIZ_STATE[msg.chat_id] = {"qs": qs, "i": 0, "score": 0}
+    QUIZ_STATE[msg.chat_id] = {"qs": qs, "i": 0, "score": 0, "topic": topic[:80]}
     await msg.reply_text(f"🎯 اختبار {len(qs)} أسئلة — اختر الجواب من الأزرار")
     await send_quiz_question(context, msg.chat_id, QUIZ_STATE[msg.chat_id])
 
@@ -1870,6 +2184,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         ]
         answer = await chat_reply(msg.chat_id, parts, "[رسالة صوتية]")
     except Exception as e:
+        record_error("voice", str(e))
         await msg.reply_text(f"ما كدرت أفهم التسجيل: {e}")
         return
     await msg.reply_text(answer)
@@ -1900,10 +2215,12 @@ async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             chat_id=update.effective_chat.id,
         )
     except Exception as e:
+        record_error("plan", str(e))
         await update.message.reply_text(f"ما كدرت أعمل الخطة: {e}")
         return
     add_history(update.effective_chat.id, "user", "/plan " + details[:200])
     add_history(update.effective_chat.id, "model", answer[:2000])
+    add_topic("plan", details)
     await update.message.reply_text(answer[:3900])
 
 
@@ -1929,10 +2246,12 @@ async def cmd_flashcards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             chat_id=update.effective_chat.id,
         )
     except Exception as e:
+        record_error("flashcards", str(e))
         await update.message.reply_text(f"ما كدرت أعمل البطاقات: {e}")
         return
     add_history(update.effective_chat.id, "user", "/flashcards " + topic[:200])
     add_history(update.effective_chat.id, "model", answer[:2000])
+    add_topic("flashcards", topic)
     await update.message.reply_text(answer[:3900])
 
 
@@ -1981,11 +2300,13 @@ async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             chat_id=msg.chat_id,
         )
     except Exception as e:
+        record_error("exam", str(e))
         await msg.reply_text(f"ما كدرت أعمل الامتحان: {e}")
         return
     notes = clean_answer_key(notes)
     add_history(msg.chat_id, "user", "/exam " + topic[:200])
     add_history(msg.chat_id, "model", notes[:2000])
+    add_topic("exam", topic)
     path = build_docx(notes)
     try:
         with open(path, "rb") as fh:
@@ -2077,8 +2398,10 @@ async def cmd_sum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             chat_id=chat_id,
         )
     except Exception as e:
+        record_error("sum", str(e))
         await msg.reply_text(f"ما كدرت ألخص: {e}")
         return
+    add_topic("sum", text[:100])
     await msg.reply_text(answer)
 
 
@@ -2120,10 +2443,12 @@ async def cmd_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             chat_id=msg.chat_id,
         )
     except Exception as e:
+        record_error("file", str(e))
         await msg.reply_text(f"ما كدرت أجيب المحتوى: {e}")
         return
     add_history(msg.chat_id, "user", "/file " + topic[:200])
     add_history(msg.chat_id, "model", notes[:2000])
+    add_topic("file", topic)
     path = build_docx(notes)
     try:
         with open(path, "rb") as fh:
@@ -2173,10 +2498,12 @@ async def cmd_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             chat_id=msg.chat_id,
         )
     except Exception as e:
+        record_error("pdf", str(e))
         await msg.reply_text(f"ما كدرت أجيب المحتوى: {e}")
         return
     add_history(msg.chat_id, "user", "/pdf " + topic[:200])
     add_history(msg.chat_id, "model", notes[:2000])
+    add_topic("pdf", topic)
     path = await build_pdf(notes)
     try:
         with open(path, "rb") as fh:
@@ -2210,6 +2537,7 @@ async def cmd_img(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         data = await make_image(prompt)
         await msg.reply_photo(photo=data, caption=f"🎨 {prompt}")
     except Exception as e:
+        record_error("img", str(e))
         await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
 
 
@@ -2221,6 +2549,7 @@ async def improve_photo(
     try:
         desc = await describe_image_for_prompt(context, file_id, msg.chat_id, extra)
     except Exception as e:
+        record_error("img-describe", str(e))
         await msg.reply_text(f"ما كدرت أقرا الصورة: {e}")
         return
     if not desc:
@@ -2231,6 +2560,7 @@ async def improve_photo(
         data = await make_image(prompt)
         await msg.reply_photo(photo=data, caption="🎨 نسخة محسّنة ✨")
     except Exception as e:
+        record_error("img-improve", str(e))
         await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
 
 
@@ -2377,6 +2707,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             add_history(msg.chat_id, "user", text[:2000])
             add_history(msg.chat_id, "model", "[صورة مولّدة]")
         except Exception as e:
+            record_error("img-chat", str(e))
             await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
         return
     if (
@@ -2392,6 +2723,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             msg.chat_id, [{"text": text}], text[:2000]
         )
     except Exception as e:
+        record_error("chat", str(e))
         await msg.reply_text(f"صار خطأ: {e}")
         return
     await msg.reply_text(answer)
@@ -2440,6 +2772,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             msg.chat_id, parts, caption or "[صورة]"
         )
     except Exception as e:
+        record_error("photo", str(e))
         await msg.reply_text(f"ما كدرت أقرا الصورة: {e}")
         return
     await msg.reply_text(answer)
@@ -2994,6 +3327,7 @@ async def run_doc_action(msg, action: str) -> None:
                 chat_id=chat_id,
             )
         except Exception as e:
+            record_error("doc-richai", str(e))
             await msg.reply_text(f"ما كدرت أحسّن النص: {e}")
             return
         blocks = parse_img_markers(notes, imgs)
@@ -3042,6 +3376,7 @@ async def run_doc_action(msg, action: str) -> None:
                 chat_id=chat_id,
             )
         except Exception as e:
+            record_error("doc-flashcards", str(e))
             await msg.reply_text(f"ما كدرت أسوي البطاقات: {e}")
             return
         try:
@@ -3062,6 +3397,7 @@ async def run_doc_action(msg, action: str) -> None:
                 chat_id=chat_id,
             )
         except Exception as e:
+            record_error("doc-notes", str(e))
             await msg.reply_text(f"ما كدرت ألخص الملف: {e}")
             notes = ""
         if notes:
@@ -3088,6 +3424,7 @@ async def run_doc_action(msg, action: str) -> None:
             if lang == "both":
                 qs = strip_bilingual_options(qs)
         except Exception as e:
+            record_error("doc-mcq", str(e))
             await msg.reply_text(f"ما كدرت أسوي الـ MCQ: {e}")
             qs = ""
         if qs:
@@ -3123,6 +3460,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         data = bytes(await tg_file.download_as_bytearray())
         text = extract_text(doc.file_name or "", data)
     except Exception as e:
+        record_error("document", str(e))
         await msg.reply_text(f"ما كدرت أقرا الملف: {e}")
         return
     if not text.strip():
@@ -3212,6 +3550,14 @@ async def _reminder_loop(application: Application) -> None:
         await asyncio.sleep(30)
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        record_error("handler", repr(context.error)[:400])
+    except Exception:
+        pass
+    log.exception("unhandled error", exc_info=context.error)
+
+
 async def _post_init(application: Application) -> None:
     if not WEBHOOK_URL:
         await _health_server()
@@ -3224,6 +3570,7 @@ def main() -> None:
     if not GEMINI_API_KEY:
         raise SystemExit("GEMINI_API_KEY is not set")
     app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
+    app.add_error_handler(on_error)
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
@@ -3232,6 +3579,11 @@ def main() -> None:
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CommandHandler("chat", cmd_chat))
+    app.add_handler(CommandHandler("progress", cmd_progress))
+    app.add_handler(CommandHandler("logs", cmd_logs))
+    app.add_handler(CommandHandler("topics", cmd_topics))
+    app.add_handler(CommandHandler("say", cmd_say))
+    app.add_handler(CommandHandler("translate", cmd_translate))
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("sum", cmd_sum))
     app.add_handler(CommandHandler("file", cmd_file))
