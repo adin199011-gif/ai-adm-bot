@@ -1574,6 +1574,20 @@ IMAGE_PHRASES = (
     "make an image", "make image", "image of", "picture of", "paint",
 )
 
+IMAGE_VERBS = (
+    "أنشئ", "انشئ", "تنشئ", "أنشأ", "انشأ", "تنشأ", "ترسم", "ارسم", "رسم",
+    "تصمم", "صمم", "تصنع", "اصنع", "تسوي", "سوي", "تعمل", "اعمل", "تولد", "ولد",
+    "ولّد", "تولّد", "تعطني", "اعطني", "عطني", "اريد", "أريد", "ابي", "أبي",
+    "ابغى", "أبغى", "اصنعلي", "سويلي", "اعمللي", "هات", "جيب", "خلّي", "خلي",
+)
+
+IMAGE_NOUNS = ("صورة", "صوره", "رسمة", "رسمه", "صور", "رسم")
+
+NOT_IMAGE_WORDS = (
+    "ملخص", "لخص", "تلخيص", "اشرح", "فسر", "حلل", "امتحان", "اختبار", "mcq",
+    "أسئلة", "اسئلة", "شرح", "قارن", "اشرحلي", "حل", "ترجم", "ملاحظات",
+)
+
 
 def is_image_request(text: str) -> bool:
     t = (text or "").lower().strip()
@@ -1582,7 +1596,11 @@ def is_image_request(text: str) -> bool:
     stripped = IMAGE_PREFIX_RE.sub("", t, count=1)
     if stripped != t and stripped:
         return True
-    return any(k in t for k in IMAGE_PHRASES)
+    if any(k in t for k in NOT_IMAGE_WORDS):
+        return False
+    if any(k in t for k in IMAGE_PHRASES):
+        return True
+    return any(n in t for n in IMAGE_NOUNS) and any(v in t for v in IMAGE_VERBS)
 
 
 async def typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
@@ -2249,21 +2267,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if "pdf" in low and any(
         k in text
         for k in ("ملخص", "ملف", "سوي", "سويلي", "اعمل", "اعملي", "اريد", "أريد", "طلع", "حول")
+        and not is_image_request(text)
     ):
         context.args = text.split()
         await cmd_pdf(update, context)
         return
-    if (
-        len(text) < 300
-        and not is_image_request(text)
-        and any(k in text for k in ("ملخص", "لخص", "تلخيص"))
-    ):
-        context.args = text.split()
-        await cmd_sum(update, context)
-        return
-    await typing(context, msg.chat_id)
     if is_image_request(text):
         prompt = IMAGE_PREFIX_RE.sub("", text, count=1).strip() or text
+        await typing(context, msg.chat_id)
         try:
             data = await make_image(prompt)
             await msg.reply_photo(photo=data, caption=f"🎨 {prompt[:200]}")
@@ -2272,6 +2283,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception as e:
             await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
         return
+    if (
+        len(text) < 300
+        and any(k in text for k in ("ملخص", "لخص", "تلخيص"))
+    ):
+        context.args = text.split()
+        await cmd_sum(update, context)
+        return
+    await typing(context, msg.chat_id)
     try:
         answer = await chat_reply(
             msg.chat_id, [{"text": text}], text[:2000]
