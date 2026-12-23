@@ -75,6 +75,7 @@ MAX_DOC_CHARS = 600000
 CHUNK_CHARS = 30000
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+CF_TEXT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 
 SYSTEM_CHAT = (
     "أنت AI ADM، مساعد دراسي شخصي على تلغرام. أجب بلغة المستخدم (افتراضياً العربية) "
@@ -263,10 +264,10 @@ def main_menu_kb() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("📝 امتحان تجريبي", callback_data="m:exam"),
-                InlineKeyboardButton("📄 ملف Word", callback_data="m:file"),
+                InlineKeyboardButton("📄 ملخص Word", callback_data="m:file"),
             ],
             [
-                InlineKeyboardButton("📕 ملف PDF", callback_data="m:pdf"),
+                InlineKeyboardButton("📕 ملخص PDF", callback_data="m:pdf"),
                 InlineKeyboardButton("🎨 أنشئ صورة", callback_data="m:img"),
             ],
             [
@@ -807,8 +808,7 @@ class GeminiError(RuntimeError):
     pass
 
 
-async def _backup_generate(contents: list[dict], system: str | None, max_tokens: int) -> str:
-    """Second AI provider used when Gemini's free quota runs out."""
+def _openai_msgs(contents: list[dict], system: str | None) -> list[dict]:
     msgs = []
     if system:
         msgs.append({"role": "system", "content": system})
@@ -819,6 +819,40 @@ async def _backup_generate(contents: list[dict], system: str | None, max_tokens:
         )
         if txt.strip():
             msgs.append({"role": role, "content": txt})
+    return msgs
+
+
+async def _cf_generate(contents: list[dict], system: str | None, max_tokens: int) -> str:
+    """Cloudflare Workers AI (llama-3.3-70b) as a third text provider."""
+    msgs = _openai_msgs(contents, system)
+    if not msgs:
+        raise GeminiError("لا يوجد نص للإرسال")
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/"
+        + CF_TEXT_MODEL
+    )
+    body = {"messages": msgs, "max_tokens": max_tokens}
+    async with httpx.AsyncClient(timeout=180) as client:
+        r = await client.post(
+            url,
+            headers={"Authorization": "Bearer " + CF_API_TOKEN, "Content-Type": "application/json"},
+            json=body,
+        )
+    if r.status_code != 200:
+        raise GeminiError(f"Cloudflare ({r.status_code}): {r.text[:200]}")
+    data = r.json()
+    try:
+        text = (data["result"]["response"] or "").strip()
+    except (KeyError, TypeError):
+        text = ""
+    if not text:
+        raise GeminiError("Cloudflare ما رجّع رد")
+    return repair_mojibake(fix_arabic_letters(strip_md(text)))
+
+
+async def _backup_generate(contents: list[dict], system: str | None, max_tokens: int) -> str:
+    """Second AI provider used when Gemini's free quota runs out."""
+    msgs = _openai_msgs(contents, system)
     if not msgs:
         raise GeminiError("لا يوجد نص للإرسال للمزوّد البديل")
 
@@ -856,6 +890,21 @@ async def _backup_generate(contents: list[dict], system: str | None, max_tokens:
     if not text:
         raise GeminiError("المزوّد البديل ما رجّع رد")
     return repair_mojibake(fix_arabic_letters(strip_md(text)))
+
+
+async def _any_backup_generate(contents: list[dict], system: str | None, max_tokens: int) -> str:
+    """Try Groq/OpenRouter, then Cloudflare, then keyless Pollinations text."""
+    errors = []
+    try:
+        return await _backup_generate(contents, system, max_tokens)
+    except Exception as e:
+        errors.append(str(e))
+    if CF_ACCOUNT_ID and CF_API_TOKEN:
+        try:
+            return await _cf_generate(contents, system, max_tokens)
+        except Exception as e:
+            errors.append(str(e))
+    raise GeminiError(" | ".join(errors) or "المزوّد البديل ما رجّع رد")
 
 
 async def _gemini_call(
@@ -913,9 +962,9 @@ async def gemini_generate(
     pref = "auto" if has_image else get_model_pref(chat_id)
     if pref == "groq":
         try:
-            return await _backup_generate(contents, system, max_tokens)
+            return await _any_backup_generate(contents, system, max_tokens)
         except Exception as e:
-            log.warning("chosen provider groq failed, trying gemini: %s", e)
+            log.warning("chosen provider failed, trying gemini: %s", e)
             return await _gemini_call(
                 contents, system=system, max_tokens=max_tokens, model=model
             )
@@ -925,7 +974,7 @@ async def gemini_generate(
         if has_image or pref == "gemini":
             raise
         try:
-            out = await _backup_generate(contents, system, max_tokens)
+            out = await _any_backup_generate(contents, system, max_tokens)
             log.warning("gemini failed, used backup provider: %s", e)
             return out
         except Exception as be:
