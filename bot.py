@@ -1589,6 +1589,16 @@ NOT_IMAGE_WORDS = (
 )
 
 
+# Words that carry no picture content when someone says "make a better one than this"
+PROMPT_FILLER = re.compile(
+    r"(?:^|\s)(?:تقدر|تقدرين|ممكن|لو\s*سمحت|يا\s*ريت|ياريت|بليز|please|can\s+you|"
+    r"لو|تكدر|هلا|مرحبا|شنو|رايك|رأيك|"
+    r"أفضل|افضل|أحسن|احسن|أحلى|احلى|أجمل|اجمل|أقوى|اقوى|أحسن|أحسن|"
+    r"من|هاي|هذي|هذه|هذا|ذلك|منها|منه|لي|إلى|الى|بس|فقط|؟|\?)+(?=\s|$)",
+    re.I,
+)
+
+
 def is_image_request(text: str) -> bool:
     t = (text or "").lower().strip()
     if not t:
@@ -1601,6 +1611,53 @@ def is_image_request(text: str) -> bool:
     if any(k in t for k in IMAGE_PHRASES):
         return True
     return any(n in t for n in IMAGE_NOUNS) and any(v in t for v in IMAGE_VERBS)
+
+
+def clean_image_prompt(text: str) -> str:
+    """Leave only the descriptive part of an image request."""
+    p = IMAGE_PREFIX_RE.sub("", text or "", count=1).strip()
+    low = p.lower()
+    for ph in sorted(IMAGE_PHRASES, key=len, reverse=True):
+        idx = low.find(ph)
+        if idx != -1:
+            p = (p[:idx] + " " + p[idx + len(ph):]).strip()
+            low = p.lower()
+    # verb + noun remnants like "تنشئ صورة"
+    p = re.sub(
+        r"(?:تقدر|تكدر|ممكن|يا\s*ريت|ياريت|لو\s*سمحت|بليز)?\s*"
+        r"(?:تنشئ|تنشأ|أنشئ|انشئ|أنشأ|انشأ|ترسم|ارسم|تصمم|صمم|تصنع|اصنع|تسوي|سوي|"
+        r"تعمل|اعمل|تولد|ولّد|تعطني|اعطني|عطني|تريد|اريد|أريد|ابي|أبي|ابغى)"
+        r"\s*(?:لي|ليا|الي|إلي)?\s*"
+        r"(?:صورة|صوره|صور|رسمة|رسمه|رسم)(?:\s|$|؟|\?)",
+        " ",
+        p,
+    )
+    p = PROMPT_FILLER.sub(" ", p)
+    p = re.sub(r"\s+", " ", p).strip(" .،,؟?!")
+    return p
+
+
+async def describe_image_for_prompt(
+    context: ContextTypes.DEFAULT_TYPE, file_id: str, chat_id: int, extra: str = ""
+) -> str:
+    tg_file = await context.bot.get_file(file_id)
+    data = bytes(await tg_file.download_as_bytearray())
+    b64 = base64.b64encode(data).decode("ascii")
+    instruction = (
+        "Describe this image in English in one detailed paragraph for an AI image generator: "
+        "main subject, look, clothing, colors, pose, background, lighting and art style. "
+        "Return only the description, with no extra words."
+    )
+    if extra:
+        instruction += f" The user also wants: {extra}"
+    parts = [
+        {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
+        {"text": instruction},
+    ]
+    desc = await gemini_generate(
+        [{"role": "user", "parts": parts}], max_tokens=500, chat_id=None
+    )
+    return (desc or "").strip()
 
 
 async def typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
@@ -2142,6 +2199,9 @@ async def cmd_img(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     msg = update.message
     prompt = " ".join(context.args).strip()
+    if msg.reply_to_message and msg.reply_to_message.photo:
+        await improve_photo(update, context, msg.reply_to_message.photo[-1].file_id, prompt)
+        return
     if not prompt:
         await msg.reply_text("اكتب وصف الصورة بعد الأمر، مثل: /img خلية نبات")
         return
@@ -2149,6 +2209,27 @@ async def cmd_img(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         data = await make_image(prompt)
         await msg.reply_photo(photo=data, caption=f"🎨 {prompt}")
+    except Exception as e:
+        await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
+
+
+async def improve_photo(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, file_id: str, extra: str = ""
+) -> None:
+    msg = update.message
+    await typing(context, msg.chat_id)
+    try:
+        desc = await describe_image_for_prompt(context, file_id, msg.chat_id, extra)
+    except Exception as e:
+        await msg.reply_text(f"ما كدرت أقرا الصورة: {e}")
+        return
+    if not desc:
+        await msg.reply_text("ما كدرت أفهم الصورة — جرب ترسلها مرة ثانية.")
+        return
+    prompt = desc + ", highly detailed, high quality, clean composition, sharp focus"
+    try:
+        data = await make_image(prompt)
+        await msg.reply_photo(photo=data, caption="🎨 نسخة محسّنة ✨")
     except Exception as e:
         await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
 
@@ -2273,7 +2354,22 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await cmd_pdf(update, context)
         return
     if is_image_request(text):
-        prompt = IMAGE_PREFIX_RE.sub("", text, count=1).strip() or text
+        ref = msg.reply_to_message
+        if ref is not None and getattr(ref, "photo", None):
+            await improve_photo(update, context, ref.photo[-1].file_id)
+            return
+        if ref is not None and getattr(ref, "document", None) and (
+            ref.document.mime_type or ""
+        ).startswith("image/"):
+            await improve_photo(update, context, ref.document.file_id)
+            return
+        prompt = clean_image_prompt(text)
+        if len(prompt.split()) < 2:
+            await msg.reply_text(
+                "اكتبلي شنو تريد بالصورة بالضبط 🎨\n"
+                "أو رُد على صورة بـ «حسّنها» وأنا أسوي نسخة أحسن منها"
+            )
+            return
         await typing(context, msg.chat_id)
         try:
             data = await make_image(prompt)
@@ -2310,6 +2406,10 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     msg = update.message
     caption = (msg.caption or "").strip()
+    if caption and is_image_request(caption):
+        extra = clean_image_prompt(caption)
+        await improve_photo(update, context, msg.photo[-1].file_id, extra if len(extra.split()) >= 2 else "")
+        return
     pending = PENDING.pop(msg.chat_id, None)
     instr = caption
     if pending:
