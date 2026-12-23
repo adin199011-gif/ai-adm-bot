@@ -1,6 +1,6 @@
 """AI ADM — a personal Telegram study assistant bot.
 
-Features: chat with an AI model, summarize text or files (PDF/DOCX/TXT),
+Features: chat with an AI model, summarize text, links or files (PDF/DOCX/TXT),
 create downloadable DOCX/PDF study files, generate images, voice notes,
 quizzes, saved notes and reminders, interactive button quizzes.
 """
@@ -125,7 +125,8 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • أرسل رسالة صوتية وراح أفهمها وأرد عليك
 • /stats و /users و /chat: إحصائيات ومستخدمين ومحادثات (للمالك)
 
-أرسل ملف PDF أو DOCX أو TXT وراح أسألك: تريد ملخص أو MCQs أو الاثنين — PDF أو Word،
+أرسل ملف PDF أو DOCX أو TXT، أو دز رابط (PDF أو صفحة)، وراح أسألك:
+تريد ملخص أو MCQs أو الاثنين — PDF أو Word،
 وتختار اللغة: عربي أو English أو الاثنين ✅
 وكذلك صورة صفحة كتاب راح أقراها.
 
@@ -172,7 +173,6 @@ MODEL_NAMES = {
 }
 
 LETTERS = {"أ": 0, "ا": 0, "ب": 1, "ج": 2, "د": 3, "A": 0, "B": 1, "C": 2, "D": 3}
-AR_LETTERS = ["أ", "ب", "ج", "د"]
 
 QUIZ_STATE: dict[int, dict] = {}
 
@@ -2062,6 +2062,67 @@ async def cmd_img(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
 
 
+async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
+    msg = update.message
+    chat_id = msg.chat_id
+    await msg.reply_text("⏳ أنزّل الرابط وأقراه...")
+    try:
+        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0 (AI ADM bot)"})
+    except Exception as e:
+        await msg.reply_text(f"ما كدرت أنزّل الرابط: {e}")
+        return
+    if r.status_code != 200:
+        await msg.reply_text(f"الرابط ردّ ({r.status_code}) — تأكد إنه صحيح ومفتوح.")
+        return
+    data = r.content
+    if len(data) > 18 * 1024 * 1024:
+        await msg.reply_text("الملف بالرابط أكبر من 18 ميغا.")
+        return
+    ctype = (r.headers.get("content-type") or "").lower()
+    name = urllib.parse.unquote(url.split("?")[0].rstrip("/").split("/")[-1]) or "link"
+    if "pdf" in ctype or data[:4] == b"%PDF":
+        fname = name if name.lower().endswith(".pdf") else name + ".pdf"
+    elif "html" in ctype or data.lstrip()[:1].startswith(b"<"):
+        fname = name + ".html"
+        html = data.decode("utf-8", errors="ignore")
+        html = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", html)
+        txt = re.sub(r"(?is)<[^>]+>", " ", html)
+        txt = re.sub(r"\s+", " ", txt)
+        data = txt.encode("utf-8")
+    else:
+        fname = name
+    try:
+        text = extract_text(fname, data)
+    except Exception as e:
+        await msg.reply_text(f"ما كدرت أقرا الرابط: {e}")
+        return
+    if not text.strip():
+        await msg.reply_text("الرابط ما بيه نص أقراه.")
+        return
+    clipped = text[:MAX_DOC_CHARS]
+    DOC_CACHE[chat_id] = clipped
+    COND_CACHE.pop(chat_id, None)
+    if len(DOC_CACHE) > 50:
+        DOC_CACHE.pop(next(iter(DOC_CACHE)))
+    try:
+        RICH_CACHE[chat_id] = extract_doc_blocks(fname, data)
+        if len(RICH_CACHE) > 20:
+            RICH_CACHE.pop(next(iter(RICH_CACHE)))
+    except Exception:
+        log.warning("rich cache failed (link)", exc_info=True)
+    try:
+        save_doc_state(chat_id, clipped, RICH_CACHE.get(chat_id, []), DOC_LANG.get(chat_id, "ar"))
+    except Exception:
+        log.warning("save doc state failed (link)", exc_info=True)
+    await msg.reply_text(
+        f"وصلني الرابط ✅ ({fname[:40]}) — اللغة الحالية: "
+        f"{LANG_NAMES.get(DOC_LANG.get(chat_id, 'ar'), 'العربية')}\n"
+        "شنو تريد أسوي بيه؟ اختار من الأزرار:",
+        reply_markup=doc_menu_kb(),
+    )
+
+
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -2072,6 +2133,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     text = (msg.text or "").strip()
     if not text:
+        return
+    if re.match(r"^https?://\S+$", text):
+        await on_link(update, context, text)
         return
     pending = PENDING.pop(msg.chat_id, None)
     if pending:
