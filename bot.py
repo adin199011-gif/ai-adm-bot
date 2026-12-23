@@ -1557,17 +1557,32 @@ async def deny(update: Update) -> None:
         )
 
 
+IMAGE_PREFIX_RE = re.compile(
+    r"^\s*(?:img|image|picture|صوره|صورة)\s*[/:\-–—]?\s*", re.I
+)
+
+IMAGE_PHRASES = (
+    "ارسم", "رسمة", "رسم لي", "سوي صورة", "سويلي صورة", "سو صورة", "سولي صورة",
+    "اعمل صورة", "اعملي صورة", "اعمللي صورة", "اعمل لي صورة", "صمم صورة", "صمملي صورة",
+    "صمم لي صورة", "ولد صورة", "ولّد صورة", "وليد صورة", "توليد صورة", "صور لي", "صورلي",
+    "اعطني صورة", "عطني صورة", "اريد صورة", "أريد صورة", "ابي صورة", "أبي صورة",
+    "ابغا صورة", "ابغى صورة", "أنشأ صورة", "أنشئ صورة", "أنشا صورة", "انشئ صورة",
+    "انشا صورة", "انشاء صورة", "إنشاء صورة", "أنشأ لي صورة", "أنشئ لي صورة",
+    "انشئ لي صورة", "انشألي صورة", "انشئلي صورة", "أنشألي صورة", "اكتبلي صورة",
+    "اصنع صورة", "اصنعلي صورة", "اصنع لي صورة", "اعمل لي رسمة", "ارسملي", "ارسم لي",
+    "draw", "generate an image", "generate image", "create an image", "create image",
+    "make an image", "make image", "image of", "picture of", "paint",
+)
+
+
 def is_image_request(text: str) -> bool:
-    t = (text or "").lower()
-    keys = (
-        "ارسم", "رسمة", "سوي صورة", "سويلي صورة", "سو صورة", "سولي صورة",
-        "اعمل صورة", "اعملي صورة", "اعمللي صورة", "صمم صورة", "صمملي صورة", "صمم لي صورة",
-        "ولد صورة", "ولّد صورة", "صور لي", "صورلي", "اعطني صورة", "عطني صورة",
-        "اريد صورة", "أريد صورة", "ابي صورة", "أبي صورة", "ابغا صورة", "ابغى صورة",
-        "draw", "generate an image", "generate image", "create an image", "create image",
-        "make an image", "make image", "image of", "picture of", "paint",
-    )
-    return any(k in t for k in keys)
+    t = (text or "").lower().strip()
+    if not t:
+        return False
+    stripped = IMAGE_PREFIX_RE.sub("", t, count=1)
+    if stripped != t and stripped:
+        return True
+    return any(k in t for k in IMAGE_PHRASES)
 
 
 async def typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
@@ -2248,9 +2263,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await typing(context, msg.chat_id)
     if is_image_request(text):
+        prompt = IMAGE_PREFIX_RE.sub("", text, count=1).strip() or text
         try:
-            data = await make_image(text)
-            await msg.reply_photo(photo=data, caption=f"🎨 {text[:200]}")
+            data = await make_image(prompt)
+            await msg.reply_photo(photo=data, caption=f"🎨 {prompt[:200]}")
             add_history(msg.chat_id, "user", text[:2000])
             add_history(msg.chat_id, "model", "[صورة مولّدة]")
         except Exception as e:
