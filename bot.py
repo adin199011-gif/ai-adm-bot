@@ -122,7 +122,7 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • /id: يعرض رقم حسابك
 • /quiz موضوع: اختبار تفاعلي بالأزرار — تصحيح فوري ودرجة
 • /progress: تقدمك في الاختبارات ونقاط الضعف
-• /say نص: يرد عليك برسالة صوتية
+• /say نص (أو /say سمعني سورة الفاتحة): يرد عليك برسالة صوتية
 • /translate نص: ترجمة (أو /translate en نص)
 • /save نص (أو رُدّ على رسالة): يحفظ ملخص؛ /notes يعرض ملخصاتك
 • /remind 30m نص: تذكير؛ /reminders يعرض تذكيراتك
@@ -1428,7 +1428,7 @@ async def tts_mp3(text: str, lang: str = "ar") -> bytes:
             cur = (cur + " " + word).strip()
     if cur:
         chunks.append(cur)
-    chunks = chunks[:6]
+    chunks = chunks[:8]
     if not chunks:
         raise GeminiError("ما أكو نص")
     out = b""
@@ -1844,7 +1844,6 @@ def clean_image_prompt(text: str) -> str:
         if idx != -1:
             p = (p[:idx] + " " + p[idx + len(ph):]).strip()
             low = p.lower()
-    # verb + noun remnants like "تنشئ صورة"
     p = re.sub(
         r"(?:تقدر|تكدر|ممكن|يا\s*ريت|ياريت|لو\s*سمحت|بليز)?\s*"
         r"(?:تنشئ|تنشأ|أنشئ|انشئ|أنشأ|انشأ|ترسم|ارسم|تصمم|صمم|تصنع|اصنع|تسوي|سوي|"
@@ -1966,6 +1965,13 @@ async def cmd_topics(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text(topics_text())
 
 
+SAY_REQUEST_RE = re.compile(
+    r"^\s*(?:سمعني|سمعنيلي|سمّعني|سمعنا|اقرأ\s*لي|اقرألي|اقرالي|اقرأ|أقرأ|قلي|قليلي|كلي|قول\s*لي|قولي|شغللي|شغل\s*لي|"
+    r"تكدر\s*تقلي|read\s+me|say\s+out|recite)\s*",
+    re.I,
+)
+
+
 async def cmd_say(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -1975,17 +1981,46 @@ async def cmd_say(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not text and msg.reply_to_message and msg.reply_to_message.text:
         text = msg.reply_to_message.text.strip()
     if not text:
-        await msg.reply_text("اكتب: /say النص اللي تريد أسمعه بصوت — أو رُد على رسالة بـ /say")
+        await msg.reply_text(
+            "اكتب: /say النص اللي تريد أسمعه بصوت — أو /say سمعني سورة الفاتحة — أو رُد على رسالة بـ /say"
+        )
         return
     await typing(context, msg.chat_id)
-    lang = "ar" if re.search(r"[\u0600-\u06FF]", text) else "en"
-    try:
-        audio = await tts_mp3(text, lang)
+    speak = text
+    m = SAY_REQUEST_RE.match(text)
+    if m and text[m.end():].strip():
+        req = text[m.end():].strip()
         try:
-            await msg.reply_voice(voice=audio, caption=text[:200])
+            speak = await gemini_generate(
+                [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "text": "اكتب النص المطلوب التالي جاهزاً للقراءة بصوت عالٍ، بالضبط "
+                                "وبدون أي شرح أو مقدمة أو تعليق أو أرقام آيات إن كان قرآناً، "
+                                "واكتبه بالعربية كما هو: "
+                                + req
+                            }
+                        ],
+                    }
+                ],
+                max_tokens=1200,
+                chat_id=msg.chat_id,
+            )
+        except Exception as e:
+            record_error("say-text", str(e))
+            speak = req
+        speak = (speak or "").strip() or req
+    lang = "ar" if re.search(r"[\u0600-\u06FF]", speak) else "en"
+    try:
+        audio = await tts_mp3(speak, lang)
+        try:
+            await msg.reply_voice(voice=audio, caption=speak[:200])
         except Exception:
-            await msg.reply_audio(audio=audio, title="AI ADM", caption=text[:200])
+            await msg.reply_audio(audio=audio, title="AI ADM", caption=speak[:200])
     except Exception as e:
+        record_error("say", str(e))
         await msg.reply_text(f"ما كدرت أسوي رسالة صوتية: {e}")
 
 
@@ -2029,6 +2064,7 @@ async def cmd_translate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             chat_id=msg.chat_id,
         )
     except Exception as e:
+        record_error("translate", str(e))
         await msg.reply_text(f"ما كدرت أترجم: {e}")
         return
     await msg.reply_text(out[:3900])
