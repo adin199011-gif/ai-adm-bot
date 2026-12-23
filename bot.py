@@ -118,6 +118,7 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • /file: مثل /file ملخص قانون العقوبات — يطلعلك ملف Word جاهز
 • /pdf: مثل /pdf خلية نبات — يطلعلك ملف PDF
 • /img: مثل /img رسمة خلية نبات — يولد صورة
+• /model: اختيار النموذج (تلقائي / Gemini / Groq)
 • /id: يعرض رقم حسابك
 • /quiz موضوع: أسئلة اختبار ومراجعة
 • /save نص (أو رُدّ على رسالة): يحفظ ملخص؛ /notes يعرض ملخصاتك
@@ -165,6 +166,20 @@ PROMPTS = {
 
 PENDING = {}
 
+MODEL_NAMES = {
+    "auto": "تلقائي (Gemini أول، ثم Groq)",
+    "gemini": "Gemini فقط",
+    "groq": "Groq فقط",
+}
+
+
+def model_kb(current: str) -> InlineKeyboardMarkup:
+    rows = []
+    for key in ("auto", "gemini", "groq"):
+        label = ("✅ " if current == key else "") + MODEL_NAMES[key]
+        rows.append([InlineKeyboardButton(label, callback_data="m:mod_" + key)])
+    return InlineKeyboardMarkup(rows)
+
 
 def main_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -187,6 +202,9 @@ def main_menu_kb() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("⏰ تذكيراتي", callback_data="m:reminders"),
+                InlineKeyboardButton("🤖 النموذج", callback_data="m:model"),
+            ],
+            [
                 InlineKeyboardButton("❓ المساعدة", callback_data="m:help"),
             ],
         ]
@@ -208,6 +226,21 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     chat_id = q.message.chat_id
     if action == "help" or action == "menu":
         await q.message.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
+        return
+    if action == "model":
+        cur = get_model_pref(chat_id)
+        await q.message.reply_text(
+            f"🤖 النموذج الحالي: {MODEL_NAMES.get(cur, MODEL_NAMES['auto'])}\nاختر النموذج:",
+            reply_markup=model_kb(cur),
+        )
+        return
+    if action.startswith("mod_"):
+        choice = action[4:]
+        if choice in MODEL_NAMES:
+            set_model_pref(chat_id, choice)
+            await _set_menu_text(
+                q.message, f"✅ صار النموذج: {MODEL_NAMES[choice]}", model_kb(choice)
+            )
         return
     if action == "notes":
         rows = list_notes(update.effective_user.id)
@@ -550,6 +583,40 @@ def _docs_db(conn: sqlite3.Connection) -> None:
     )
 
 
+def _prefs_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS prefs (chat_id INTEGER PRIMARY KEY, model TEXT)"
+    )
+
+
+def get_model_pref(chat_id) -> str:
+    if not chat_id:
+        return "auto"
+    conn = _db()
+    try:
+        _prefs_db(conn)
+        row = conn.execute(
+            "SELECT model FROM prefs WHERE chat_id = ?", (chat_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return row[0] if row and row[0] in MODEL_NAMES else "auto"
+
+
+def set_model_pref(chat_id: int, choice: str) -> None:
+    conn = _db()
+    try:
+        _prefs_db(conn)
+        conn.execute(
+            "INSERT INTO prefs (chat_id, model) VALUES (?, ?) "
+            "ON CONFLICT(chat_id) DO UPDATE SET model = excluded.model",
+            (chat_id, choice),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def save_doc_state(chat_id: int, text: str, blocks: list, lang: str) -> None:
     import pickle
 
@@ -662,7 +729,7 @@ async def _backup_generate(contents: list[dict], system: str | None, max_tokens:
             "Authorization": "Bearer " + GROQ_API_KEY,
             "Content-Type": "application/json",
         }
-        model = BACKUP_AI_MODEL or "llama-3.3-70b-versatile"
+        model = BACKUP_AI_MODEL or "openai/gpt-oss-120b"
     else:
         url = "https://text.pollinations.ai/openai"
         headers = {"Content-Type": "application/json"}
@@ -728,17 +795,26 @@ async def _gemini_call(
 
 async def gemini_generate(
     contents: list[dict], system: str | None = None, max_tokens: int = 2048,
-    model: str | None = None,
+    model: str | None = None, chat_id=None,
 ) -> str:
     has_image = any(
         isinstance(p, dict) and ("inlineData" in p or "inline_data" in p)
         for c in contents
         for p in c.get("parts", [])
     )
+    pref = "auto" if has_image else get_model_pref(chat_id)
+    if pref == "groq":
+        try:
+            return await _backup_generate(contents, system, max_tokens)
+        except Exception as e:
+            log.warning("chosen provider groq failed, trying gemini: %s", e)
+            return await _gemini_call(
+                contents, system=system, max_tokens=max_tokens, model=model
+            )
     try:
         return await _gemini_call(contents, system=system, max_tokens=max_tokens, model=model)
     except Exception as e:
-        if has_image:
+        if has_image or pref == "gemini":
             raise
         try:
             out = await _backup_generate(contents, system, max_tokens)
@@ -778,7 +854,9 @@ async def vision_reply(chat_id: int, user_parts: list[dict], user_note: str) -> 
     for m in models:
         contents = get_history(chat_id) + [{"role": "user", "parts": user_parts}]
         try:
-            answer = await gemini_generate(contents, system=SYSTEM_CHAT, max_tokens=2048, model=m)
+            answer = await gemini_generate(
+                contents, system=SYSTEM_CHAT, max_tokens=2048, model=m, chat_id=chat_id
+            )
         except Exception as e:
             last_error = e
             continue
@@ -794,7 +872,9 @@ async def vision_reply(chat_id: int, user_parts: list[dict], user_note: str) -> 
 
 async def chat_reply(chat_id: int, user_parts: list[dict], user_note: str) -> str:
     contents = get_history(chat_id) + [{"role": "user", "parts": user_parts}]
-    answer = await gemini_generate(contents, system=SYSTEM_CHAT, max_tokens=2048)
+    answer = await gemini_generate(
+        contents, system=SYSTEM_CHAT, max_tokens=2048, chat_id=chat_id
+    )
     add_history(chat_id, "user", user_note)
     add_history(chat_id, "model", answer)
     return answer
@@ -1308,6 +1388,18 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
 
 
+async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    chat_id = update.effective_chat.id
+    cur = get_model_pref(chat_id)
+    await update.message.reply_text(
+        f"🤖 النموذج الحالي: {MODEL_NAMES.get(cur, MODEL_NAMES['auto'])}\nاختر النموذج:",
+        reply_markup=model_kb(cur),
+    )
+
+
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(str(update.effective_user.id))
 
@@ -1365,6 +1457,7 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 }
             ],
             max_tokens=2048,
+            chat_id=msg.chat_id,
         )
     except Exception as e:
         await msg.reply_text(f"ما كدرت أعمل الأسئلة: {e}")
@@ -1514,6 +1607,7 @@ async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "قسّمها على الأيام، وحدد لكل يوم ماذا يدرس وكم ساعة، وأضف نصائح قصيرة للمراجعة. "
                 "اكتبها بلغة المستخدم، بشكل واضح ومرتب:\n\n" + details[:MAX_TEXT_CHARS]}]}],
             max_tokens=2048,
+            chat_id=update.effective_chat.id,
         )
     except Exception as e:
         await update.message.reply_text(f"ما كدرت أعمل الخطة: {e}")
@@ -1542,6 +1636,7 @@ async def cmd_flashcards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 "اعمل 10 بطاقات مراجعة (سؤال وجواب) قصيرة وواضحة عن الموضوع التالي، "
                 "بلغة المستخدم، بهذا الشكل:\n🃏 س: ...\n✅ ج: ...\n\nالموضوع:\n\n" + topic[:MAX_TEXT_CHARS]}]}],
             max_tokens=2048,
+            chat_id=update.effective_chat.id,
         )
     except Exception as e:
         await update.message.reply_text(f"ما كدرت أعمل البطاقات: {e}")
@@ -1593,6 +1688,7 @@ async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "ولا تسأل عن مؤلف أي ملف أو اسم الدكتور. "
                 "الموضوع:\n\n" + topic[:MAX_TEXT_CHARS]}]}],
             max_tokens=8000,
+            chat_id=msg.chat_id,
         )
     except Exception as e:
         await msg.reply_text(f"ما كدرت أعمل الامتحان: {e}")
@@ -1685,6 +1781,7 @@ async def cmd_sum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 }
             ],
             max_tokens=2048,
+            chat_id=chat_id,
         )
     except Exception as e:
         await msg.reply_text(f"ما كدرت ألخص: {e}")
@@ -1727,6 +1824,7 @@ async def cmd_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 }
             ],
             max_tokens=4096,
+            chat_id=msg.chat_id,
         )
     except Exception as e:
         await msg.reply_text(f"ما كدرت أجيب المحتوى: {e}")
@@ -1779,6 +1877,7 @@ async def cmd_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 }
             ],
             max_tokens=4096,
+            chat_id=msg.chat_id,
         )
     except Exception as e:
         await msg.reply_text(f"ما كدرت أجيب المحتوى: {e}")
@@ -2483,6 +2582,7 @@ async def run_doc_action(msg, action: str) -> None:
             notes = await gemini_generate(
                 [{"role": "user", "parts": [{"text": prompt}]}],
                 max_tokens=6000,
+                chat_id=chat_id,
             )
         except Exception as e:
             await msg.reply_text(f"ما كدرت أحسّن النص: {e}")
@@ -2530,6 +2630,7 @@ async def run_doc_action(msg, action: str) -> None:
             fc = await gemini_generate(
                 [{"role": "user", "parts": [{"text": FLASHCARDS_FROM_FILE.format(lang=lang_str) + text}]}],
                 max_tokens=4000,
+                chat_id=chat_id,
             )
         except Exception as e:
             await msg.reply_text(f"ما كدرت أسوي البطاقات: {e}")
@@ -2549,6 +2650,7 @@ async def run_doc_action(msg, action: str) -> None:
             notes = await gemini_generate(
                 [{"role": "user", "parts": [{"text": NOTES_FROM_FILE.format(lang=lang_str) + text}]}],
                 max_tokens=6000,
+                chat_id=chat_id,
             )
         except Exception as e:
             await msg.reply_text(f"ما كدرت ألخص الملف: {e}")
@@ -2571,6 +2673,7 @@ async def run_doc_action(msg, action: str) -> None:
             qs = await gemini_generate(
                 [{"role": "user", "parts": [{"text": MCQ_FROM_FILE.format(lang=lang_str) + text}]}],
                 max_tokens=8000,
+                chat_id=chat_id,
             )
             qs = clean_answer_key(qs)
             if lang == "both":
@@ -2714,6 +2817,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("users", cmd_users))
