@@ -74,6 +74,8 @@ DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT") or 0)
 HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "20"))
 MAX_FILE_MB = 20
 MAX_TEXT_CHARS = 100000
+MAX_DOC_CHARS = 600000
+CHUNK_CHARS = 30000
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
@@ -825,6 +827,47 @@ async def gemini_generate(
             raise e
 
 
+COND_CACHE: dict[int, str] = {}
+
+CHUNK_PROMPT = (
+    "هذا جزء {i} من {n} من ملف دراسي. لخّص هذا الجزء تلخيصاً كاملاً ومركزاً "
+    "يحفظ كل الأفكار والأرقام والأسماء والقواعد المهمة، بنقاط مرتبة بلا حذف معلومات، "
+    "بلغة محتوى الملف نفسه، وبدون أي تنسيق ماركداون:\n\n"
+)
+
+
+async def condense_text(chat_id, text: str) -> str:
+    """Split a long file into parts, summarize each, and join them."""
+    if len(text) <= CHUNK_CHARS:
+        return text
+    chunks: list[str] = []
+    cur: list[str] = []
+    size = 0
+    for line in text.splitlines():
+        if size + len(line) + 1 > CHUNK_CHARS and cur:
+            chunks.append("\n".join(cur))
+            cur = []
+            size = 0
+        cur.append(line)
+        size += len(line) + 1
+    if cur:
+        chunks.append("\n".join(cur))
+    parts: list[str] = []
+    n = len(chunks)
+    for i, ch in enumerate(chunks, 1):
+        try:
+            s = await gemini_generate(
+                [{"role": "user", "parts": [{"text": CHUNK_PROMPT.format(i=i, n=n) + ch}]}],
+                max_tokens=2500,
+                chat_id=chat_id,
+            )
+        except Exception as e:
+            log.warning("chunk %s/%s failed: %s", i, n, e)
+            s = ch[:4000]
+        parts.append(f"[الجزء {i}]\n{s}")
+    return "\n\n".join(parts)[:MAX_TEXT_CHARS]
+
+
 VISION_REFUSAL_HINTS = (
     "لا يمكنني رؤية",
     "لا أستطيع رؤية",
@@ -1566,7 +1609,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if voice is None:
         return
     if voice.file_size and voice.file_size > MAX_FILE_MB * 1024 * 1024:
-        await msg.reply_text(f"التسجيل كبير (الحد {MAX_FILE_MB} ميغا).")
+        await msg.reply_text("التسجيل أكبر من 20 ميغا وهذا حد تلغرام نفسه للبوتات. قصّ المقطع أو اضغطه أو دزه رابط وأنا أسمعه.")
         return
     await typing(context, msg.chat_id)
     try:
@@ -1764,6 +1807,9 @@ async def cmd_sum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text("أرسل /sum مع النص، أو رُد به على رسالة، أو أرسل ملف.")
         return
     await typing(context, chat_id)
+    if len(text) > CHUNK_CHARS:
+        await msg.reply_text("النص طويل — أقسّمه وألخّص كل جزء...")
+        text = await condense_text(chat_id, text)
     clipped = text[:MAX_TEXT_CHARS]
     try:
         answer = await gemini_generate(
@@ -2560,6 +2606,13 @@ async def run_doc_action(msg, action: str) -> None:
     if not text:
         await msg.reply_text("الملف صار قديم — دزه مرة ثانية وأختارلك.")
         return
+    if len(text) > CHUNK_CHARS:
+        condensed = COND_CACHE.get(chat_id)
+        if not condensed:
+            await _set_menu_text(msg, "⏳ الملف طويل — أقسّمه وألخّص كل جزء...")
+            condensed = await condense_text(chat_id, text)
+            COND_CACHE[chat_id] = condensed
+        text = condensed
     lang = DOC_LANG.get(chat_id, "ar")
     lang_str = LANG_STR.get(lang, LANG_STR["ar"])
     if action == "richai":
@@ -2706,7 +2759,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if doc is None:
         return
     if doc.file_size and doc.file_size > MAX_FILE_MB * 1024 * 1024:
-        await msg.reply_text(f"الملف كبير (الحد {MAX_FILE_MB} ميغا).")
+        await msg.reply_text(f"الملف أكبر من 20 ميغا وهذا حد تلغرام نفسه للبوتات.")
         return
     await typing(context, msg.chat_id)
     try:
@@ -2719,8 +2772,9 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not text.strip():
         await msg.reply_text("الملف ما بيه نص أقراه (يمكن صور ممسوحة).")
         return
-    clipped = text[:MAX_TEXT_CHARS]
+    clipped = text[:MAX_DOC_CHARS]
     DOC_CACHE[msg.chat_id] = clipped
+    COND_CACHE.pop(msg.chat_id, None)
     if len(DOC_CACHE) > 50:
         DOC_CACHE.pop(next(iter(DOC_CACHE)))
     try:
