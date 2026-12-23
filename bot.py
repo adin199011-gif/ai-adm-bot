@@ -4,8 +4,8 @@ Features: chat with an AI model, summarize text or files (PDF/DOCX/TXT),
 create downloadable DOCX/PDF study files, generate images, voice notes,
 quizzes, saved notes and reminders.
 
-Text and vision use the Google Gemini API (free tier); images try a chain of
-free image providers (Cloudflare, Together, Hugging Face, Gemini, Pollinations).
+Text and vision use the Google Gemini API (free tier) with a backup provider;
+images try a chain of free image providers.
 """
 
 from __future__ import annotations
@@ -65,6 +65,9 @@ CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
 CF_IMAGE_MODEL = (
     os.environ.get("CF_IMAGE_MODEL") or "@cf/black-forest-labs/flux-1-schnell"
 ).strip()
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+BACKUP_AI_MODEL = (os.environ.get("BACKUP_AI_MODEL") or "").strip()
 AUTHOR_NAME = os.environ.get("AUTHOR_NAME") or "𝑃𝐻.𝑨𝑯𝑴𝑬𝑫 𝑱.𝑯."
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT") or 0)
@@ -540,6 +543,64 @@ def list_reminders(chat_id: int) -> list[tuple]:
         conn.close()
 
 
+def _docs_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS docs ("
+        "chat_id INTEGER PRIMARY KEY, text TEXT, blocks BLOB, lang TEXT, ts REAL)"
+    )
+
+
+def save_doc_state(chat_id: int, text: str, blocks: list, lang: str) -> None:
+    import pickle
+
+    blob = None
+    try:
+        total = sum(
+            len(b[1][0]) for b in blocks if b and b[0] == "img" and isinstance(b[1], tuple)
+        )
+        if total <= 8 * 1024 * 1024:
+            blob = pickle.dumps(blocks)
+    except Exception:
+        blob = None
+    conn = _db()
+    try:
+        _docs_db(conn)
+        conn.execute(
+            "INSERT INTO docs (chat_id, text, blocks, lang, ts) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(chat_id) DO UPDATE SET text = excluded.text, blocks = excluded.blocks, "
+            "lang = excluded.lang, ts = excluded.ts",
+            (chat_id, text, blob, lang, time.time()),
+        )
+        conn.execute("DELETE FROM docs WHERE ts < ?", (time.time() - 7 * 86400,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def load_doc_state(chat_id: int):
+    conn = _db()
+    try:
+        _docs_db(conn)
+        row = conn.execute(
+            "SELECT text, blocks, lang, ts FROM docs WHERE chat_id = ?", (chat_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None
+    if time.time() - (row[3] or 0) > 7 * 86400:
+        return None
+    blocks = []
+    if row[1]:
+        try:
+            import pickle
+
+            blocks = pickle.loads(row[1])
+        except Exception:
+            blocks = []
+    return row[0], blocks, row[2] or "ar"
+
+
 def parse_when(token: str):
     token = token.lower().strip()
     try:
@@ -571,7 +632,58 @@ class GeminiError(RuntimeError):
     pass
 
 
-async def gemini_generate(
+async def _backup_generate(contents: list[dict], system: str | None, max_tokens: int) -> str:
+    """Second AI provider used when Gemini's free quota runs out."""
+    msgs = []
+    if system:
+        msgs.append({"role": "system", "content": system})
+    for c in contents:
+        role = "assistant" if c.get("role") == "model" else "user"
+        txt = "".join(
+            p.get("text", "") for p in c.get("parts", []) if isinstance(p, dict)
+        )
+        if txt.strip():
+            msgs.append({"role": role, "content": txt})
+    if not msgs:
+        raise GeminiError("لا يوجد نص للإرسال للمزوّد البديل")
+
+    if OPENROUTER_API_KEY:
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        headers = {
+            "Authorization": "Bearer " + OPENROUTER_API_KEY,
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/adin199011-gif/ai-adm-bot",
+            "X-Title": "AI ADM",
+        }
+        model = BACKUP_AI_MODEL or "meta-llama/llama-3.3-70b-instruct:free"
+    elif GROQ_API_KEY:
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        headers = {
+            "Authorization": "Bearer " + GROQ_API_KEY,
+            "Content-Type": "application/json",
+        }
+        model = BACKUP_AI_MODEL or "llama-3.3-70b-versatile"
+    else:
+        url = "https://text.pollinations.ai/openai"
+        headers = {"Content-Type": "application/json"}
+        model = BACKUP_AI_MODEL or "openai"
+
+    body = {"model": model, "messages": msgs, "max_tokens": max_tokens, "temperature": 0.7}
+    async with httpx.AsyncClient(timeout=180) as client:
+        r = await client.post(url, headers=headers, json=body)
+    if r.status_code != 200:
+        raise GeminiError(f"المزوّد البديل ردّ ({r.status_code})")
+    data = r.json()
+    try:
+        text = (data["choices"][0]["message"]["content"] or "").strip()
+    except (KeyError, IndexError, TypeError):
+        text = ""
+    if not text:
+        raise GeminiError("المزوّد البديل ما رجّع رد")
+    return repair_mojibake(fix_arabic_letters(strip_md(text)))
+
+
+async def _gemini_call(
     contents: list[dict], system: str | None = None, max_tokens: int = 2048,
     model: str | None = None,
 ) -> str:
@@ -612,6 +724,29 @@ async def gemini_generate(
             reason = data["candidates"][0].get("finishReason", "")
         raise GeminiError(f"ما وصلني رد من الموديل. {reason}".strip())
     return repair_mojibake(fix_arabic_letters(strip_md(text)))
+
+
+async def gemini_generate(
+    contents: list[dict], system: str | None = None, max_tokens: int = 2048,
+    model: str | None = None,
+) -> str:
+    has_image = any(
+        isinstance(p, dict) and ("inlineData" in p or "inline_data" in p)
+        for c in contents
+        for p in c.get("parts", [])
+    )
+    try:
+        return await _gemini_call(contents, system=system, max_tokens=max_tokens, model=model)
+    except Exception as e:
+        if has_image:
+            raise
+        try:
+            out = await _backup_generate(contents, system, max_tokens)
+            log.warning("gemini failed, used backup provider: %s", e)
+            return out
+        except Exception as be:
+            log.warning("backup provider also failed: %s", be)
+            raise e
 
 
 VISION_REFUSAL_HINTS = (
@@ -2303,6 +2438,9 @@ async def run_doc_action(msg, action: str) -> None:
         lang = action[5:]
         if lang in LANG_STR:
             DOC_LANG[chat_id] = lang
+            saved_lang = load_doc_state(chat_id)
+            if saved_lang:
+                save_doc_state(chat_id, saved_lang[0], saved_lang[1], lang)
             await _set_menu_text(
                 msg,
                 f"وصلني ملفك ✅ اللغة الحالية: {LANG_NAMES[lang]}\n"
@@ -2311,6 +2449,15 @@ async def run_doc_action(msg, action: str) -> None:
             )
         return
     text = DOC_CACHE.get(chat_id, "")
+    if not text:
+        saved = load_doc_state(chat_id)
+        if saved:
+            text, blocks_saved, lang_saved = saved
+            DOC_CACHE[chat_id] = text
+            if blocks_saved:
+                RICH_CACHE[chat_id] = blocks_saved
+            if chat_id not in DOC_LANG:
+                DOC_LANG[chat_id] = lang_saved
     if not text:
         await msg.reply_text("الملف صار قديم — دزه مرة ثانية وأختارلك.")
         return
@@ -2479,6 +2626,15 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             RICH_CACHE.pop(next(iter(RICH_CACHE)))
     except Exception:
         log.warning("rich cache failed", exc_info=True)
+    try:
+        save_doc_state(
+            msg.chat_id,
+            clipped,
+            RICH_CACHE.get(msg.chat_id, []),
+            DOC_LANG.get(msg.chat_id, "ar"),
+        )
+    except Exception:
+        log.warning("save doc state failed", exc_info=True)
     cap = (msg.caption or "").strip().lower()
     action = None
     if "pdf" in cap:
