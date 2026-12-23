@@ -2,10 +2,7 @@
 
 Features: chat with an AI model, summarize text or files (PDF/DOCX/TXT),
 create downloadable DOCX/PDF study files, generate images, voice notes,
-quizzes, saved notes and reminders.
-
-Text and vision use the Google Gemini API (free tier) with a backup provider;
-images try a chain of free image providers.
+quizzes, saved notes and reminders, interactive button quizzes.
 """
 
 from __future__ import annotations
@@ -122,7 +119,7 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • /img: مثل /img رسمة خلية نبات — يولد صورة
 • /model: اختيار النموذج (تلقائي / Gemini / Groq)
 • /id: يعرض رقم حسابك
-• /quiz موضوع: أسئلة اختبار ومراجعة
+• /quiz موضوع: اختبار تفاعلي بالأزرار — تصحيح فوري ودرجة
 • /save نص (أو رُدّ على رسالة): يحفظ ملخص؛ /notes يعرض ملخصاتك
 • /remind 30m نص: تذكير؛ /reminders يعرض تذكيراتك
 • أرسل رسالة صوتية وراح أفهمها وأرد عليك
@@ -174,6 +171,80 @@ MODEL_NAMES = {
     "groq": "Groq فقط",
 }
 
+LETTERS = {"أ": 0, "ا": 0, "ب": 1, "ج": 2, "د": 3, "A": 0, "B": 1, "C": 2, "D": 3}
+AR_LETTERS = ["أ", "ب", "ج", "د"]
+
+QUIZ_STATE: dict[int, dict] = {}
+
+QUIZ_PROMPT = (
+    "اعمل اختباراً قصيراً من 5 أسئلة اختيار من متعدد عن الموضوع التالي، بلغة المستخدم، "
+    "واتبع هذا الشكل بالضبط بدون أي نص آخر:\n"
+    "1. نص السؤال الأول\n"
+    "أ) الخيار الأول\n"
+    "ب) الخيار الثاني\n"
+    "ج) الخيار الثالث\n"
+    "د) الخيار الرابع\n"
+    "الإجابة: ب\n\n"
+    "2. نص السؤال الثاني\n"
+    "أ) ...\n"
+    "الإجابة: أ\n\n"
+    "وهكذا خمسة أسئلة. لا تكتب أي شرح ولا أي جملة قبل أو بعد. "
+    "الموضوع:\n\n"
+)
+
+
+def parse_quiz(text: str) -> list[dict]:
+    qs: list[dict] = []
+    cur = None
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        ma = re.match(
+            r"^(?:الإجابة|الجواب|الحل|Answer|Correct)\s*[:：]?\s*[\(\[]?([أ-دA-D])[\)\]]?",
+            line,
+            re.I,
+        )
+        if ma and cur is not None:
+            cur["ans"] = LETTERS.get(ma.group(1).upper() if ma.group(1).isascii() else ma.group(1))
+            continue
+        mo = re.match(r"^[\(\[]?([أ-دA-D])[\)\]\.\-]\s*(.+)$", line)
+        if mo and cur is not None and len(cur["opts"]) < 4:
+            ch = mo.group(1)
+            cur["opts"].append((ch, mo.group(2).strip()))
+            continue
+        mq = re.match(r"^(\d+)\s*[\.\)]\s*(.+)$", line)
+        if mq:
+            cur = {"q": mq.group(2).strip(), "opts": [], "ans": None}
+            qs.append(cur)
+    good = []
+    for q in qs:
+        if len(q["opts"]) >= 2:
+            if q["ans"] is None or q["ans"] >= len(q["opts"]):
+                q["ans"] = 0
+            good.append(q)
+    return good
+
+
+def quiz_kb(qi: int, q: dict) -> InlineKeyboardMarkup:
+    rows = []
+    for j, (ch, opt) in enumerate(q["opts"][:4]):
+        label = f"{ch}) {opt}"
+        if len(label) > 40:
+            label = label[:38] + ".."
+        rows.append([InlineKeyboardButton(label, callback_data=f"qa:{qi}:{j}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def send_quiz_question(context: ContextTypes.DEFAULT_TYPE, chat_id: int, st: dict) -> None:
+    i = st["i"]
+    q = st["qs"][i]
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"❓ سؤال {i + 1} من {len(st['qs'])}\n\n{q['q']}",
+        reply_markup=quiz_kb(i, q),
+    )
+
 
 def model_kb(current: str) -> InlineKeyboardMarkup:
     rows = []
@@ -217,8 +288,43 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     q = update.callback_query
     if q is None:
         return
-    await q.answer()
     data = q.data or ""
+    if data.startswith("qa:"):
+        await q.answer()
+        chat_id = q.message.chat_id
+        try:
+            _tag, i_s, o_s = data.split(":")
+            qi, oi = int(i_s), int(o_s)
+        except Exception:
+            return
+        st = QUIZ_STATE.get(chat_id)
+        if not st or qi != st["i"]:
+            return
+        qq = st["qs"][qi]
+        correct = oi == qq.get("ans")
+        if correct:
+            st["score"] += 1
+        try:
+            await q.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        if correct:
+            fb = "✅ صح"
+        else:
+            a = qq.get("ans") or 0
+            ch, opt = qq["opts"][a]
+            fb = f"❌ غلط — الجواب الصحيح: {ch}) {opt}"
+        await q.message.reply_text(fb)
+        st["i"] += 1
+        if st["i"] < len(st["qs"]):
+            await send_quiz_question(context, chat_id, st)
+        else:
+            await q.message.reply_text(
+                f"🏁 خلص الاختبار — نتيجتك {st['score']} من {len(st['qs'])}"
+            )
+            QUIZ_STATE.pop(chat_id, None)
+        return
+    await q.answer()
     if data.startswith("d:"):
         await run_doc_action(q.message, data[2:])
         return
@@ -640,7 +746,7 @@ def save_doc_state(chat_id: int, text: str, blocks: list, lang: str) -> None:
             "lang = excluded.lang, ts = excluded.ts",
             (chat_id, text, blob, lang, time.time()),
         )
-        conn.execute("DELETE FROM docs WHERE ts < ?", (time.time() - 7 * 86400,))
+        conn.execute("DELETE FROM docs WHERE ts < ?", (time.time() - 86400 * 7,))
         conn.commit()
     finally:
         conn.close()
@@ -1484,30 +1590,23 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await typing(context, msg.chat_id)
     try:
-        answer = await gemini_generate(
-            get_history(msg.chat_id)
-            + [
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "text": "اعمل اختبار قصير من 5 أسئلة اختيار من متعدد (أ، ب، ج، د) "
-                            "حسب مستوى طالب، بلغة المستخدم، عن الموضوع التالي. "
-                            "اكتب الأسئلة أولاً ثم الأجوبة الصحيحة في النهاية تحت عنوان 'الأجوبة'. "
-                            "الموضوع:\n\n" + topic[:MAX_TEXT_CHARS]
-                        }
-                    ],
-                }
-            ],
+        raw = await gemini_generate(
+            [{"role": "user", "parts": [{"text": QUIZ_PROMPT + topic[:MAX_TEXT_CHARS]}]}],
             max_tokens=2048,
             chat_id=msg.chat_id,
         )
     except Exception as e:
         await msg.reply_text(f"ما كدرت أعمل الأسئلة: {e}")
         return
+    qs = parse_quiz(raw)
     add_history(msg.chat_id, "user", "/quiz " + topic[:200])
-    add_history(msg.chat_id, "model", answer[:2000])
-    await msg.reply_text(answer)
+    add_history(msg.chat_id, "model", raw[:2000])
+    if len(qs) < 2:
+        await msg.reply_text(raw[:3900])
+        return
+    QUIZ_STATE[msg.chat_id] = {"qs": qs, "i": 0, "score": 0}
+    await msg.reply_text(f"🎯 اختبار {len(qs)} أسئلة — اختر الجواب من الأزرار")
+    await send_quiz_question(context, msg.chat_id, QUIZ_STATE[msg.chat_id])
 
 
 async def cmd_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2759,7 +2858,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if doc is None:
         return
     if doc.file_size and doc.file_size > MAX_FILE_MB * 1024 * 1024:
-        await msg.reply_text(f"الملف أكبر من 20 ميغا وهذا حد تلغرام نفسه للبوتات.")
+        await msg.reply_text("الملف أكبر من 20 ميغا وهذا حد تلغرام نفسه للبوتات.")
         return
     await typing(context, msg.chat_id)
     try:
