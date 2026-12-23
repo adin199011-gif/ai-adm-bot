@@ -6,30 +6,6 @@ quizzes, saved notes and reminders.
 
 Text and vision use the Google Gemini API (free tier); images try a chain of
 free image providers (Cloudflare, Together, Hugging Face, Gemini, Pollinations).
-
-Environment variables:
-  TELEGRAM_BOT_TOKEN   required  token from @BotFather
-  GEMINI_API_KEY       required  key from https://aistudio.google.com/apikey
-  GEMINI_MODEL         optional  default: gemini-3.5-flash-lite
-  GEMINI_VISION_MODEL  optional  model used for photos if the main one can't see images
-  GEMINI_IMAGE_MODEL   optional  e.g. gemini-3.1-flash-image to use Gemini for images
-  CF_ACCOUNT_ID        optional  Cloudflare account id for Workers AI images
-  CF_API_TOKEN         optional  Cloudflare Workers AI token
-  CF_IMAGE_MODEL       optional  default: @cf/black-forest-labs/flux-1-schnell
-  HF_TOKEN             optional  Hugging Face token for FLUX images
-  HF_IMAGE_MODEL       optional  default: black-forest-labs/FLUX.1-schnell
-  TOGETHER_API_KEY     optional  Together AI key for FLUX images
-  TOGETHER_IMAGE_MODEL optional  default: black-forest-labs/FLUX.1-schnell-Free
-  POLLINATIONS_URL     optional  template with {prompt}
-  ALLOWED_USER_IDS     optional  comma-separated Telegram numeric user ids
-  AUTHOR_NAME          optional  who made the bot (shown in help and when asked)
-  ADMIN_ID             optional  telegram numeric id of the owner (admin)
-  DAILY_LIMIT          optional  max messages per user per 24h (0 = no limit)
-  DB_PATH              optional  sqlite path, default: ai_adm.sqlite3
-  PORT                 optional  if set, serves a tiny HTTP health check
-  WEBHOOK_URL          optional  public base URL; runs a webhook server on PORT
-                                 instead of polling
-  WEBHOOK_SECRET       optional  secret token for the webhook
 """
 
 from __future__ import annotations
@@ -115,6 +91,20 @@ _LATIN_IN_AR = re.compile(rf"(?<=[{_AR}])[A-Za-z](?=[{_AR}])")
 
 def fix_arabic_letters(text: str) -> str:
     return _LATIN_IN_AR.sub("", text)
+
+
+def repair_mojibake(text: str) -> str:
+    """Fix text where UTF-8 Arabic was decoded as Latin-1."""
+    if not text:
+        return text
+    if any(m in text for m in ("Ã", "Ø", "Ù", "ï»", "ïº")):
+        try:
+            fixed = text.encode("latin-1").decode("utf-8")
+            if fixed and fixed != text:
+                return fixed
+        except Exception:
+            return text
+    return text
 
 
 HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
@@ -245,7 +235,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 # --------------------------------------------------------------------------
-# storage: per-user conversation history in SQLite
+# storage
 # --------------------------------------------------------------------------
 
 def _db() -> sqlite3.Connection:
@@ -621,7 +611,7 @@ async def gemini_generate(
         if data.get("candidates"):
             reason = data["candidates"][0].get("finishReason", "")
         raise GeminiError(f"ما وصلني رد من الموديل. {reason}".strip())
-    return fix_arabic_letters(strip_md(text))
+    return repair_mojibake(fix_arabic_letters(strip_md(text)))
 
 
 VISION_REFUSAL_HINTS = (
@@ -816,7 +806,7 @@ async def make_image(prompt: str) -> bytes:
 
 
 # --------------------------------------------------------------------------
-# file text extraction and DOCX/PDF creation
+# file text and documents
 # --------------------------------------------------------------------------
 
 def extract_text(filename: str, data: bytes) -> str:
@@ -826,7 +816,7 @@ def extract_text(filename: str, data: bytes) -> str:
 
         reader = PdfReader(io.BytesIO(data))
         pages = [(p.extract_text() or "") for p in reader.pages]
-        return "\n".join(pages).strip()
+        return repair_mojibake("\n".join(pages).strip())
     if name.endswith(".docx"):
         from docx import Document
 
@@ -835,8 +825,8 @@ def extract_text(filename: str, data: bytes) -> str:
         for table in doc.tables:
             for row in table.rows:
                 parts.append(" | ".join(c.text.strip() for c in row.cells))
-        return "\n".join(parts).strip()
-    return data.decode("utf-8", errors="ignore").strip()
+        return repair_mojibake("\n".join(parts).strip())
+    return repair_mojibake(data.decode("utf-8", errors="ignore").strip())
 
 
 def clean_markdown(line: str) -> str:
@@ -849,7 +839,6 @@ def clean_markdown(line: str) -> str:
 
 
 def clean_answer_key(text: str) -> str:
-    """Keep answer-key lines short: '1. B' only, no translations."""
     marker = "نموذج الأجوبة"
     idx = text.find(marker)
     if idx == -1:
@@ -873,6 +862,28 @@ def clean_answer_key(text: str) -> str:
                 letter = ma.group(1)
         out.append(f"{m.group(1)}. {letter}" if letter else ln)
     return head + "\n".join(out) + "\n"
+
+
+def strip_bilingual_options(text: str) -> str:
+    """Remove Arabic translation lines that follow English A)/B)/C)/D) options."""
+    out = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        if re.match(r"^\s*[A-D][\)\.]", line) and i + 1 < len(lines):
+            nxt = lines[i + 1].strip()
+            if (
+                nxt
+                and re.search(r"[\u0600-\u06FF]", nxt)
+                and not re.search(r"[A-Za-z]", nxt)
+                and not re.match(r"^\d+[\.\)]", nxt)
+            ):
+                i += 2
+                continue
+        i += 1
+    return "\n".join(out)
 
 
 def strip_md(text: str) -> str:
@@ -980,20 +991,28 @@ def build_docx(notes: str) -> str:
 
 PDF_FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf"
 PDF_FONT_PATH = "/tmp/Amiri-Regular.ttf"
+PDF_FONT_URLS = [
+    PDF_FONT_URL,
+    "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/amiri/Amiri-Regular.ttf",
+    "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Regular.ttf",
+]
 
 
 async def _ensure_pdf_font() -> bool:
-    if os.path.exists(PDF_FONT_PATH):
+    if os.path.exists(PDF_FONT_PATH) and os.path.getsize(PDF_FONT_PATH) > 10000:
         return True
-    try:
-        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-            r = await client.get(PDF_FONT_URL)
-        if r.status_code == 200 and r.content:
-            with open(PDF_FONT_PATH, "wb") as fh:
-                fh.write(r.content)
-            return True
-    except Exception:
-        log.warning("pdf font download failed", exc_info=True)
+    for url in PDF_FONT_URLS:
+        for attempt in range(2):
+            try:
+                async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+                    r = await client.get(url)
+                if r.status_code == 200 and r.content and len(r.content) > 10000:
+                    with open(PDF_FONT_PATH, "wb") as fh:
+                        fh.write(r.content)
+                    return True
+            except Exception:
+                log.warning("pdf font download failed (%s)", url, exc_info=True)
+                await asyncio.sleep(2)
     return False
 
 
@@ -1435,7 +1454,8 @@ async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "2. أ\n"
                 "وهكذا لكل الأسئلة، مع سطر قصير للسؤال المقالي.\n"
                 "قواعد مهمة: كل خيار في سطر مستقل، لا تكتب أي رموز ماركداون مثل ** أو *، "
-                "لا تكتب أي حديث عن الملفات أو تعليمات نسخ ولصق، ولا تكرر السؤال في الأجوبة. "
+                "لا تكتب أي حديث عن الملفات أو تعليمات نسخ ولصق، ولا تكرر السؤال في الأجوبة، "
+                "ولا تسأل عن مؤلف أي ملف أو اسم الدكتور. "
                 "الموضوع:\n\n" + topic[:MAX_TEXT_CHARS]}]}],
             max_tokens=8000,
         )
@@ -1813,7 +1833,8 @@ NOTES_FROM_FILE = (
     "وأسهم ← للتسلسل أو السبب والنتيجة (مثل: السبب ← النتيجة)، "
     "وخريطة ذهنية نصية تحت عنوان # خريطة ذهنية: كل فرع رئيسي بسطر يبدأ بعلامة ثم "
     "الأفرع الفرعية في سطور تالية تبدأ بمسافات (مثلاً فرع ثم ثلاث مسافات ثم تفصيله). "
-    "وبدون أي تنسيق ماركداون مثل ** أو *، وبدون أي حديث عن الملفات أو نسخ ولصق. "
+    "وبدون أي تنسيق ماركداون مثل ** أو *، وبدون أي حديث عن الملفات أو نسخ ولصق، "
+    "ولا تكتب اسم المؤلف أو الدكتور أو الجامعة أو رقم المحاضرة. "
     "محتوى الملف:\n\n"
 )
 
@@ -1836,11 +1857,14 @@ MCQ_FROM_FILE = (
     "1. B\n"
     "2. A\n"
     "قواعد مهمة:\n"
-    "- إذا كان السؤال بالإنجليزية فاكتب خياراته بالحروف اللاتينية A) B) C) D)، "
+    "- إذا كان السؤال بالإنجليزية فاكتب خياراته A) B) C) D)، "
     "وإذا كان السؤال بالعربية فاكتب خياراته أ) ب) ج) د).\n"
-    "- في وضع الترجمة (إنجليزي ثم عربي): ترجم نص السؤال والخيارات فقط، وأضف السطر العربي "
-    "تحت كل سطر إنجليزي. أما نموذج الأجوبة فلا يُترجم أبداً: سطر واحد لكل سؤال بالشكل "
-    "\"1. B\" فقط، بدون أي كلمة بعد الحرف ولا أي نص عربي.\n"
+    "- في وضع الترجمة (إنجليزي ثم عربي): ترجم نص السؤال فقط وضع السطر العربي تحته. "
+    "أما الخيارات A) B) C) D) فاكتبها بالإنجليزية فقط بلا أي ترجمة عربية. "
+    "ونموذج الأجوبة يبقى بالحرف فقط (1. B) بلا ترجمة.\n"
+    "- ممنوع منعاً باتاً السؤال عن مؤلف الملف أو اسم الدكتور أو الجامعة أو المرحلة "
+    "أو رقم المحاضرة أو السنة أو اسم الملف؛ الأسئلة عن المحتوى العلمي فقط، "
+    "ولا تكتب اسم المؤلف في أي مكان بالامتحان.\n"
     "- اترك سطراً فارغاً واحداً بين كل سؤال والذي يليه حتى يكون التنسيق مرتباً.\n"
     "- كل خيار في سطر مستقل، لا تكتب أي ** أو *، لا تكتب حديثاً عن الملفات "
     "أو تعليمات نسخ ولصق، ولا تعد نص السؤال في الأجوبة.\n"
@@ -1947,7 +1971,7 @@ def _pdf_blocks(data: bytes) -> list:
     blocks: list = []
     last_text = ""
     for page in reader.pages:
-        text = (page.extract_text() or "").strip()
+        text = repair_mojibake((page.extract_text() or "").strip())
         for line in text.splitlines():
             line = line.strip()
             if not line:
@@ -2214,11 +2238,23 @@ def doc_menu_kb() -> InlineKeyboardMarkup:
     )
 
 
+async def _reply_document(msg, path: str, filename: str, caption: str) -> None:
+    last_err = None
+    for attempt in range(3):
+        try:
+            with open(path, "rb") as fh:
+                await msg.reply_document(document=fh, filename=filename, caption=caption)
+            return
+        except Exception as e:
+            last_err = e
+            await asyncio.sleep(2 * (attempt + 1))
+    raise last_err if last_err else RuntimeError("send failed")
+
+
 async def _send_docx(msg, notes: str, filename: str, caption: str) -> None:
     path = build_docx(notes)
     try:
-        with open(path, "rb") as fh:
-            await msg.reply_document(document=fh, filename=filename, caption=caption)
+        await _reply_document(msg, path, filename, caption)
     finally:
         try:
             os.unlink(path)
@@ -2229,8 +2265,7 @@ async def _send_docx(msg, notes: str, filename: str, caption: str) -> None:
 async def _send_pdf(msg, notes: str, filename: str = "AI_ADM_Notes.pdf", caption: str = "ملخص الملف PDF جاهز 📄") -> None:
     path = await build_pdf(notes)
     try:
-        with open(path, "rb") as fh:
-            await msg.reply_document(document=fh, filename=filename, caption=caption)
+        await _reply_document(msg, path, filename, caption)
     finally:
         try:
             os.unlink(path)
@@ -2309,9 +2344,8 @@ async def run_doc_action(msg, action: str) -> None:
         try:
             path = build_rich_docx(blocks)
             try:
-                with open(path, "rb") as fh:
-                    await msg.reply_document(document=fh, filename="AI_ADM_Smart.docx",
-                                             caption="النسخة المحسّنة بالذكاء الاصطناعي + صور الملف ✨")
+                await _reply_document(msg, path, "AI_ADM_Smart.docx",
+                                      "النسخة المحسّنة بالذكاء الاصطناعي + صور الملف ✨")
             finally:
                 try:
                     os.unlink(path)
@@ -2334,8 +2368,7 @@ async def run_doc_action(msg, action: str) -> None:
                 path = build_rich_docx(blocks)
                 fname, cap = "AI_ADM_Rich.docx", "النسخة المنسقة Word جاهزة 🖼"
             try:
-                with open(path, "rb") as fh:
-                    await msg.reply_document(document=fh, filename=fname, caption=cap)
+                await _reply_document(msg, path, fname, cap)
             finally:
                 try:
                     os.unlink(path)
@@ -2393,6 +2426,8 @@ async def run_doc_action(msg, action: str) -> None:
                 max_tokens=8000,
             )
             qs = clean_answer_key(qs)
+            if lang == "both":
+                qs = strip_bilingual_options(qs)
         except Exception as e:
             await msg.reply_text(f"ما كدرت أسوي الـ MCQ: {e}")
             qs = ""
@@ -2401,12 +2436,12 @@ async def run_doc_action(msg, action: str) -> None:
                 try:
                     await _send_pdf(msg, qs, "AI_ADM_MCQ.pdf", "امتحان الـ MCQ PDF جاهز 📝")
                 except Exception as e:
-                    await msg.reply_text(f"ما كدرت أسوي PDF للـ MCQ: {e}")
+                    await msg.reply_text(f"صار خلل أثناء إرسال ملف الـ MCQ، جرب مرة ثانية: {e}")
             else:
                 try:
                     await _send_docx(msg, qs, "AI_ADM_MCQ.docx", "امتحان الـ MCQ جاهز 📝")
                 except Exception as e:
-                    await msg.reply_text(f"ما كدرت أسوي ملف Word للـ MCQ: {e}")
+                    await msg.reply_text(f"صار خلل أثناء إرسال ملف الـ MCQ، جرب مرة ثانية: {e}")
 
 
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2468,7 +2503,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 # --------------------------------------------------------------------------
-# health server for free hosts that expect an open port
+# health server
 # --------------------------------------------------------------------------
 
 async def _health_server() -> None:
