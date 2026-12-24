@@ -114,9 +114,10 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 
 • أي رسالة عادية: محادثة مع الذكاء الاصطناعي
 • /new: بدء محادثة جديدة (مسح السياق)
+• /explain موضوع: شرح مبسط من الصفر
 • /sum: أرسله مع نص، أو رُدّ به على رسالة، لتلخيصها
 • /file: مثل /file ملخص قانون العقوبات — يطلعلك ملف Word جاهز
-• /pdf: مثل /pdf خلية نبات — يطلعلك ملف PDF
+• /pdf: مثل /pdf خلية نبات — يطلعلك ملف PDF بغلاف وفهرس
 • /img: مثل /img رسمة خلية نبات — يولد صورة
 • /model: اختيار النموذج (تلقائي / Gemini / Groq / Cloudflare)
 • /id: يعرض رقم حسابك
@@ -124,10 +125,11 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • /progress: تقدمك في الاختبارات ونقاط الضعف
 • /say نص (أو /say سمعني سورة الفاتحة): يرد عليك برسالة صوتية
 • /translate نص: ترجمة (أو /translate en نص)
+• /poll سؤال | خيار1 | خيار2: استفتاء بالأزرار
 • /save نص (أو رُدّ على رسالة): يحفظ ملخص؛ /notes يعرض ملخصاتك
 • /remind 30m نص: تذكير؛ /reminders يعرض تذكيراتك
 • أرسل رسالة صوتية وراح أفهمها وأرد عليك
-• /stats و /users و /chat و /logs و /topics (للمالك)
+• /stats و /users و /chat و /logs و /topics و /ban و /unban (للمالك)
 
 أرسل ملف PDF أو DOCX أو TXT، أو دز رابط (PDF أو صفحة)، وراح أسألك:
 تريد ملخص أو MCQs أو الاثنين — PDF أو Word،
@@ -583,6 +585,43 @@ def over_daily_limit(update: Update) -> bool:
     finally:
         conn.close()
     return n >= DAILY_LIMIT
+
+
+def _bans_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS bans (user_id INTEGER PRIMARY KEY, ts REAL)"
+    )
+
+
+def is_banned(user_id) -> bool:
+    if not user_id:
+        return False
+    try:
+        conn = _db()
+        try:
+            _bans_db(conn)
+            row = conn.execute("SELECT 1 FROM bans WHERE user_id = ?", (user_id,)).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def set_ban(user_id: int, banned: bool) -> None:
+    conn = _db()
+    try:
+        _bans_db(conn)
+        if banned:
+            conn.execute(
+                "INSERT INTO bans (user_id, ts) VALUES (?, ?) ON CONFLICT(user_id) DO NOTHING",
+                (user_id, time.time()),
+            )
+        else:
+            conn.execute("DELETE FROM bans WHERE user_id = ?", (user_id,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _notes_db(conn: sqlite3.Connection) -> None:
@@ -1640,24 +1679,35 @@ PDF_FONT_URLS = [
     "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/amiri/Amiri-Regular.ttf",
     "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Regular.ttf",
 ]
+PDF_BOLD_PATH = "/tmp/Amiri-Bold.ttf"
 
 
-async def _ensure_pdf_font() -> bool:
-    if os.path.exists(PDF_FONT_PATH) and os.path.getsize(PDF_FONT_PATH) > 10000:
+async def _fetch_font(path: str, urls: list[str]) -> bool:
+    if os.path.exists(path) and os.path.getsize(path) > 10000:
         return True
-    for url in PDF_FONT_URLS:
+    for url in urls:
         for attempt in range(2):
             try:
                 async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
                     r = await client.get(url)
                 if r.status_code == 200 and r.content and len(r.content) > 10000:
-                    with open(PDF_FONT_PATH, "wb") as fh:
+                    with open(path, "wb") as fh:
                         fh.write(r.content)
                     return True
             except Exception:
                 log.warning("pdf font download failed (%s)", url, exc_info=True)
                 await asyncio.sleep(2)
     return False
+
+
+async def _ensure_pdf_font() -> bool:
+    return await _fetch_font(PDF_FONT_PATH, PDF_FONT_URLS)
+
+
+async def _ensure_pdf_bold() -> bool:
+    return await _fetch_font(
+        PDF_BOLD_PATH, [u.replace("Amiri-Regular.ttf", "Amiri-Bold.ttf") for u in PDF_FONT_URLS]
+    )
 
 
 async def build_pdf(notes: str) -> str:
@@ -1963,6 +2013,100 @@ async def cmd_topics(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.message.reply_text("هذا الأمر للمالك فقط.")
         return
     await update.message.reply_text(topics_text())
+
+
+async def cmd_ban(update: Update, context: ContextTypes.DEFAULT_TYPE, unban: bool = False) -> None:
+    if not is_admin(update):
+        await update.message.reply_text("هذا الأمر للمالك فقط.")
+        return
+    msg = update.message
+    target = None
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        target = msg.reply_to_message.from_user.id
+    elif context.args and context.args[0].lstrip("-").isdigit():
+        target = int(context.args[0])
+    if not target:
+        await msg.reply_text(
+            "رُد على رسالة الشخص بـ /ban أو اكتب /ban رقم حسابه — وكذلك /unban"
+        )
+        return
+    set_ban(target, not unban)
+    if unban:
+        await msg.reply_text(f"انفك الحظر عن {target} ✅")
+    else:
+        await msg.reply_text(f"انحظر {target} ✅")
+
+
+async def cmd_unban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await cmd_ban(update, context, unban=True)
+
+
+async def cmd_poll(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    msg = update.message
+    raw = " ".join(context.args).strip()
+    parts = [p.strip() for p in re.split(r"[|؛]|\n", raw) if p.strip()]
+    if len(parts) < 3:
+        await msg.reply_text(
+            "اكتب: /poll السؤال | الخيار الأول | الخيار الثاني\n"
+            "مثال: /poll أي مادة نراجع أول؟ | رياضيات | فيزياء | كيمياء"
+        )
+        return
+    question = parts[0][:300]
+    options = [p[:100] for p in parts[1:11]]
+    try:
+        await context.bot.send_poll(
+            chat_id=msg.chat_id, question=question, options=options, is_anonymous=False
+        )
+    except Exception as e:
+        record_error("poll", str(e))
+        await msg.reply_text(f"ما كدرت أسوي الاستفتاء: {e}")
+
+
+async def cmd_explain(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
+    msg = update.message
+    topic = " ".join(context.args).strip()
+    if not topic and msg.reply_to_message and msg.reply_to_message.text:
+        topic = msg.reply_to_message.text
+    if not topic:
+        await msg.reply_text("اكتب: /explain موضوع — مثال: /explain قانون أوم")
+        return
+    await typing(context, msg.chat_id)
+    try:
+        answer = await gemini_generate(
+            [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": "اشرح الموضوع التالي شرحاً مبسطاً من الصفر لطالب مبتدئ: ابدأ "
+                            "بفكرة عامة بسيطة، ثم الخطوات والمفاهيم الأساسية بنقاط قصيرة، ثم "
+                            "مثال عملي، ثم خطأ شائع يجب تجنبه، وأخيراً خلاصة بثلاث نقاط. "
+                            "اكتب بلغة المستخدم، بعناوين قصيرة تبدأ بـ #، بدون أي ** أو *:\n\n"
+                            + topic[:MAX_TEXT_CHARS]
+                        }
+                    ],
+                }
+            ],
+            max_tokens=2048,
+            chat_id=msg.chat_id,
+        )
+    except Exception as e:
+        record_error("explain", str(e))
+        await msg.reply_text(f"ما كدرت أشرح: {e}")
+        return
+    add_history(msg.chat_id, "user", "/explain " + topic[:200])
+    add_history(msg.chat_id, "model", answer[:2000])
+    add_topic("explain", topic)
+    await msg.reply_text(answer[:3900])
 
 
 SAY_REQUEST_RE = re.compile(
@@ -2540,7 +2684,7 @@ async def cmd_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     add_history(msg.chat_id, "user", "/pdf " + topic[:200])
     add_history(msg.chat_id, "model", notes[:2000])
     add_topic("pdf", topic)
-    path = await build_pdf(notes)
+    path = await build_pdf_pro(notes, title=topic[:80])
     try:
         with open(path, "rb") as fh:
             await msg.reply_document(
@@ -3198,9 +3342,19 @@ async def build_rich_pdf(blocks: list) -> str:
             story.append(Spacer(1, 8))
     fd, path = tempfile.mkstemp(suffix=".pdf")
     os.close(fd)
+
+    def _pagenum(canv, doc):
+        try:
+            canv.saveState()
+            canv.setFont("Helvetica", 9)
+            canv.drawCentredString(A4[0] / 2, 1.1 * cm, str(doc.page))
+            canv.restoreState()
+        except Exception:
+            pass
+
     doc = SimpleDocTemplate(path, pagesize=A4, rightMargin=1.9 * cm, leftMargin=1.9 * cm,
                             topMargin=1.7 * cm, bottomMargin=1.7 * cm)
-    doc.build(story or [Spacer(1, 10)])
+    doc.build(story or [Spacer(1, 10)], onFirstPage=_pagenum, onLaterPages=_pagenum)
     return path
 
 
@@ -3268,7 +3422,7 @@ async def _send_docx(msg, notes: str, filename: str, caption: str) -> None:
 
 
 async def _send_pdf(msg, notes: str, filename: str = "AI_ADM_Notes.pdf", caption: str = "ملخص الملف PDF جاهز 📄") -> None:
-    path = await build_pdf(notes)
+    path = await build_pdf_pro(notes)
     try:
         await _reply_document(msg, path, filename, caption)
     finally:
@@ -3618,6 +3772,10 @@ def main() -> None:
     app.add_handler(CommandHandler("progress", cmd_progress))
     app.add_handler(CommandHandler("logs", cmd_logs))
     app.add_handler(CommandHandler("topics", cmd_topics))
+    app.add_handler(CommandHandler("ban", cmd_ban))
+    app.add_handler(CommandHandler("unban", cmd_unban))
+    app.add_handler(CommandHandler("poll", cmd_poll))
+    app.add_handler(CommandHandler("explain", cmd_explain))
     app.add_handler(CommandHandler("say", cmd_say))
     app.add_handler(CommandHandler("translate", cmd_translate))
     app.add_handler(CommandHandler("new", cmd_new))
