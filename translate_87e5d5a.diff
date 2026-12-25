@@ -1,0 +1,33 @@
+--- a/bot.py	2026-12-25 12:59:02.412024494 +0000
++++ b/bot.py	2026-12-25 12:59:02.423936324 +0000
+@@ -22,6 +22,7 @@
+ from pathlib import Path
+ 
+ import httpx
++from deep_translator import GoogleTranslator
+ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
+ from telegram.constants import ChatAction
+ from telegram.ext import (
+@@ -1537,7 +1538,22 @@
+     return base64.b64decode(b64)
+ 
+ 
++async def to_english(text: str) -> str:
++    if not re.search(r"[\u0600-\u06FF]", text):
++        return text
++    try:
++        translator = GoogleTranslator(source="auto", target="en")
++        result = await asyncio.wait_for(
++            asyncio.to_thread(translator.translate, text[:4500]), timeout=10
++        )
++        return result or text
++    except Exception as e:
++        log.warning("translation failed: %s", type(e).__name__)
++        return text
++
++
+ async def make_image(prompt: str) -> bytes:
++    prompt = await to_english(prompt)
+     providers = []
+     if CF_ACCOUNT_ID and CF_API_TOKEN:
+         providers.append(("cloudflare", cf_image))

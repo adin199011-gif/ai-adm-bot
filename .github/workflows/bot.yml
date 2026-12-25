@@ -29,6 +29,15 @@ jobs:
             openssl enc -d -aes-256-cbc -pbkdf2 -in ai_adm.sqlite3.enc -out ai_adm.sqlite3 -pass env:PASS || rm -f ai_adm.sqlite3
           fi
       - run: pip install -r requirements.txt
+      - name: Apply translate diff (one-time)
+        run: |
+          python apply_diff.py translate_87e5d5a.diff
+          git config user.email "actions@users.noreply.github.com"
+          git config user.name "ai-adm-bot"
+          git add bot.py
+          git diff --cached --quiet || git commit -m "bot.py: translate image prompts to English"
+          git pull --rebase --autostash || true
+          git push || true
       - name: Run bot
         env:
           TZ: Asia/Baghdad
