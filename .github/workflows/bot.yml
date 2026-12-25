@@ -31,6 +31,8 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Apply patches
         run: python patch_bot.py
+      - name: Apply update patch
+        run: git apply --whitespace=nowarn next.patch
       - name: Run bot
         env:
           TZ: Asia/Baghdad

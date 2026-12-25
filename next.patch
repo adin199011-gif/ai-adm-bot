@@ -1,0 +1,557 @@
+--- a/bot.py
++++ b/bot.py
+@@ -10,9 +10,11 @@
+ import asyncio
+ import base64
+ import io
++import ipaddress
+ import logging
+ import os
+ import re
++import socket
+ import sqlite3
+ import tempfile
+ import time
+@@ -24,6 +26,7 @@
+ from telegram.constants import ChatAction
+ from telegram.ext import (
+     Application,
++    BaseUpdateProcessor,
+     CallbackQueryHandler,
+     CommandHandler,
+     ContextTypes,
+@@ -1005,6 +1008,7 @@
+     return "\n".join(lines)[:3900]
+ 
+ 
++
+ def _wrong_db(conn: sqlite3.Connection) -> None:
+     conn.execute(
+         "CREATE TABLE IF NOT EXISTS wrongq ("
+@@ -1238,7 +1242,10 @@
+         if data.get("candidates"):
+             reason = data["candidates"][0].get("finishReason", "")
+         raise GeminiError(f"ما وصلني رد من الموديل. {reason}".strip())
+-    return repair_mojibake(fix_arabic_letters(strip_md(text)))
++    out = repair_mojibake(fix_arabic_letters(strip_md(text)))
++    if data["candidates"][0].get("finishReason") == "MAX_TOKENS":
++        out += "\n\n⚠️ تنبيه: الرد انقطع لأنه وصل الحد الأقصى، فهو ناقص."
++    return out
+ 
+ 
+ async def gemini_generate(
+@@ -1282,6 +1289,29 @@
+ 
+ 
+ COND_CACHE: dict[int, str] = {}
++PDF_LOCK = asyncio.Lock()
++
++
++class PerChatProcessor(BaseUpdateProcessor):
++    """Different chats run concurrently; updates of one chat run one by one."""
++
++    def __init__(self) -> None:
++        super().__init__(max_concurrent_updates=256)
++        self._locks: dict[int, asyncio.Lock] = {}
++
++    async def do_process_update(self, update, coroutine) -> None:
++        chat = getattr(update, "effective_chat", None)
++        if chat is None:
++            await coroutine
++            return
++        async with self._locks.setdefault(chat.id, asyncio.Lock()):
++            await coroutine
++
++    async def initialize(self) -> None:
++        pass
++
++    async def shutdown(self) -> None:
++        pass
+ 
+ CHUNK_PROMPT = (
+     "هذا جزء {i} من {n} من ملف دراسي. لخّص هذا الجزء تلخيصاً كاملاً ومركزاً "
+@@ -1290,36 +1320,47 @@
+ )
+ 
+ 
++def split_chunks(text: str, size: int = CHUNK_CHARS) -> list[str]:
++    """Split on line/word boundaries; also handles one very long line."""
++    chunks: list[str] = []
++    while len(text) > size:
++        cut = text.rfind("\n", 0, size)
++        if cut < size // 2:
++            cut = text.rfind(" ", 0, size)
++        if cut < size // 2:
++            cut = size
++        chunks.append(text[:cut])
++        text = text[cut:]
++    if text.strip():
++        chunks.append(text)
++    return chunks
++
++
+ async def condense_text(chat_id, text: str) -> str:
+-    """Split a long file into parts, summarize each, and join them."""
++    """Summarize a long file part by part. Fails loudly if any part fails."""
+     if len(text) <= CHUNK_CHARS:
+         return text
+-    chunks: list[str] = []
+-    cur: list[str] = []
+-    size = 0
+-    for line in text.splitlines():
+-        if size + len(line) + 1 > CHUNK_CHARS and cur:
+-            chunks.append("\n".join(cur))
+-            cur = []
+-            size = 0
+-        cur.append(line)
+-        size += len(line) + 1
+-    if cur:
+-        chunks.append("\n".join(cur))
++    chunks = split_chunks(text)
+     parts: list[str] = []
+     n = len(chunks)
+     for i, ch in enumerate(chunks, 1):
+-        try:
+-            s = await gemini_generate(
+-                [{"role": "user", "parts": [{"text": CHUNK_PROMPT.format(i=i, n=n) + ch}]}],
+-                max_tokens=2500,
+-                chat_id=chat_id,
+-            )
+-        except Exception as e:
+-            log.warning("chunk %s/%s failed: %s", i, n, e)
+-            s = ch[:4000]
++        for attempt in range(3):
++            try:
++                s = await gemini_generate(
++                    [{"role": "user", "parts": [{"text": CHUNK_PROMPT.format(i=i, n=n) + ch}]}],
++                    max_tokens=4000,
++                    chat_id=chat_id,
++                )
++                break
++            except Exception as e:
++                log.warning("chunk %s/%s attempt %s failed: %s", i, n, attempt + 1, e)
++                if attempt == 2:
++                    raise GeminiError(
++                        f"فشل تلخيص الجزء {i} من {n}، فما طلعت ملخص ناقص. جرّب مرة ثانية بعد شوية."
++                    ) from e
++                await asyncio.sleep(5 * (attempt + 1))
+         parts.append(f"[الجزء {i}]\n{s}")
+-    return "\n\n".join(parts)[:MAX_TEXT_CHARS]
++    return "\n\n".join(parts)
+ 
+ 
+ VISION_REFUSAL_HINTS = (
+@@ -1779,6 +1820,37 @@
+     )
+ 
+ 
++def rtl_markup(text: str, style, width: float) -> str:
++    """Wrap in logical order first, then reshape/reorder each line separately."""
++    def esc(s: str) -> str:
++        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
++
++    try:
++        import arabic_reshaper
++        from bidi.algorithm import get_display
++        from reportlab.pdfbase.pdfmetrics import stringWidth
++    except ImportError:
++        return esc(text)
++    if not re.search(r"[\u0600-\u06FF]", text):
++        return esc(text)
++
++    def visual(s: str) -> str:
++        return get_display(arabic_reshaper.reshape(s), base_dir="R")
++
++    lines: list[str] = []
++    cur = ""
++    for word in text.split():
++        cand = f"{cur} {word}" if cur else word
++        if cur and stringWidth(visual(cand), style.fontName, style.fontSize) > width:
++            lines.append(cur)
++            cur = word
++        else:
++            cur = cand
++    if cur:
++        lines.append(cur)
++    return "<br/>".join(esc(visual(x)) for x in lines)
++
++
+ async def build_pdf(notes: str) -> str:
+     from reportlab.lib import colors
+     from reportlab.lib.pagesizes import A4
+@@ -1823,6 +1895,7 @@
+     cell_head = ParagraphStyle(
+         "ch", parent=cell, textColor=colors.HexColor("#FFFFFF")
+     )
++    W = A4[0] - 4 * cm - 12
+     story = []
+     lines = notes.splitlines()
+     i = 0
+@@ -1844,11 +1917,11 @@
+                 data = []
+                 for ri, r in enumerate(rows):
+                     data.append([
+-                        Paragraph(shape(esc(r[c])) if c < len(r) and r[c] else "",
++                        Paragraph(rtl_markup(r[c], cell_head if ri == 0 else cell, W / ncol - 16) if c < len(r) and r[c] else "",
+                                   cell_head if ri == 0 else cell)
+                         for c in range(ncol)
+                     ])
+-                tbl = Table(data, repeatRows=1)
++                tbl = Table(data, colWidths=[W / ncol] * ncol, repeatRows=1)
+                 tbl.setStyle(
+                     TableStyle(
+                         [
+@@ -1866,17 +1939,18 @@
+             continue
+         if line.startswith("#"):
+             lvl = min(len(line) - len(line.lstrip("#")), 3)
+-            plain = esc(line.lstrip("#").strip())
+-            story.append(Paragraph(shape(plain) if ok else plain, heading if lvl == 1 else heading2))
++            hs = heading if lvl == 1 else heading2
++            story.append(Paragraph(rtl_markup(line.lstrip("#").strip(), hs, W - 14), hs))
+         else:
+-            safe = shape(esc(line)) if ok else line
++            safe = rtl_markup(line, body, W - 14)
+             story.append(Paragraph(safe, body))
+         story.append(Spacer(1, 4))
+         i += 1
+     fd, path = tempfile.mkstemp(suffix=".pdf")
+     os.close(fd)
+     doc = SimpleDocTemplate(path, pagesize=A4, rightMargin=2 * cm, leftMargin=2 * cm)
+-    doc.build(story or [Spacer(1, 10)])
++    async with PDF_LOCK:
++        await asyncio.to_thread(doc.build, story or [Spacer(1, 10)])
+     return path
+ 
+ 
+@@ -1984,9 +2058,10 @@
+                 break
+     doc_title = doc_title or "ملخص"
+ 
++    W = A4[0] - 3.8 * cm - 12
+     story: list = []
+     story.append(Spacer(1, 6 * cm))
+-    story.append(Paragraph(shape(esc(doc_title)) if ok else esc(doc_title), cover_title))
++    story.append(Paragraph(rtl_markup(doc_title, cover_title, W - 14), cover_title))
+     story.append(Spacer(1, 0.8 * cm))
+     story.append(Paragraph(shape(esc("ملزمة دراسية • AI ADM")) if ok else "AI ADM", cover_sub))
+     story.append(Spacer(1, 0.3 * cm))
+@@ -2019,11 +2094,11 @@
+                 data = []
+                 for ri, r in enumerate(rows):
+                     data.append([
+-                        Paragraph(shape(esc(r[c])) if c < len(r) and r[c] else "",
++                        Paragraph(rtl_markup(r[c], cell_head if ri == 0 else cell, W / ncol - 16) if c < len(r) and r[c] else "",
+                                   cell_head if ri == 0 else cell)
+                         for c in range(ncol)
+                     ])
+-                tbl = Table(data, repeatRows=1)
++                tbl = Table(data, colWidths=[W / ncol] * ncol, repeatRows=1)
+                 tbl.setStyle(TableStyle([
+                     ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#9AA7B4")),
+                     ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F3A5F")),
+@@ -2038,13 +2113,14 @@
+         if line.startswith("#"):
+             lvl = min(len(line) - len(line.lstrip("#")), 3)
+             plain = esc(line.lstrip("#").strip())
+-            para = Paragraph(shape(plain) if ok else plain, {1: h1, 2: h2, 3: h3}[lvl])
+-            para._toc_text = shape(plain) if ok else plain
++            hs = {1: h1, 2: h2, 3: h3}[lvl]
++            para = Paragraph(rtl_markup(line.lstrip("#").strip(), hs, W - 14), hs)
++            para._toc_text = esc(shape(line.lstrip("#").strip())) if ok else plain
+             para._toc_level = lvl - 1
+             story.append(para)
+             story.append(Spacer(1, 2))
+         else:
+-            safe = shape(esc(line)) if ok else esc(line)
++            safe = rtl_markup(line, bullet if line.startswith("•") else body, W - 24)
+             story.append(Paragraph(safe, bullet if line.startswith("•") else body))
+         i += 1
+ 
+@@ -2072,7 +2148,10 @@
+         path, pagesize=A4, rightMargin=1.9 * cm, leftMargin=1.9 * cm,
+         topMargin=1.7 * cm, bottomMargin=1.8 * cm,
+     )
+-    doc.multiBuild(story or [Spacer(1, 10)], onFirstPage=_pagenum, onLaterPages=_pagenum)
++    async with PDF_LOCK:
++        await asyncio.to_thread(
++            doc.multiBuild, story or [Spacer(1, 10)], onFirstPage=_pagenum, onLaterPages=_pagenum
++        )
+     return path
+ 
+ 
+@@ -2785,7 +2864,7 @@
+     add_history(msg.chat_id, "user", "/exam " + topic[:200])
+     add_history(msg.chat_id, "model", notes[:2000])
+     add_topic("exam", topic)
+-    path = build_docx(notes)
++    path = await asyncio.to_thread(build_docx, notes)
+     try:
+         with open(path, "rb") as fh:
+             await msg.reply_document(
+@@ -2855,8 +2934,13 @@
+     await typing(context, chat_id)
+     if len(text) > CHUNK_CHARS:
+         await msg.reply_text("النص طويل — أقسّمه وألخّص كل جزء...")
+-        text = await condense_text(chat_id, text)
+-    clipped = text[:MAX_TEXT_CHARS]
++        try:
++            text = await condense_text(chat_id, text)
++        except GeminiError as e:
++            record_error("sum-chunk", str(e))
++            await msg.reply_text(str(e))
++            return
++    clipped = text
+     try:
+         answer = await gemini_generate(
+             get_history(chat_id)
+@@ -2927,7 +3011,7 @@
+     add_history(msg.chat_id, "user", "/file " + topic[:200])
+     add_history(msg.chat_id, "model", notes[:2000])
+     add_topic("file", topic)
+-    path = build_docx(notes)
++    path = await asyncio.to_thread(build_docx, notes)
+     try:
+         with open(path, "rb") as fh:
+             await msg.reply_document(
+@@ -3042,43 +3126,61 @@
+         await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
+ 
+ 
+-BLOCKED_HOST_RE = re.compile(
+-    r"^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2[0-9]|3[01])\.|\[?::1\]?)",
+-    re.I,
+-)
+-
+-
+-def url_allowed(url: str) -> bool:
+-    try:
+-        host = (urllib.parse.urlparse(url).hostname or "").lower()
+-    except Exception:
++MAX_LINK_BYTES = 18 * 1024 * 1024
++
++
++async def url_allowed(url: str) -> bool:
++    """True only if the URL is http(s) and every resolved address is public."""
++    try:
++        u = urllib.parse.urlparse(url)
++        if u.scheme not in ("http", "https") or not u.hostname:
++            return False
++        infos = await asyncio.get_running_loop().getaddrinfo(
++            u.hostname, u.port or 443, type=socket.SOCK_STREAM
++        )
++        for info in infos:
++            ip = ipaddress.ip_address(info[4][0].split("%")[0])
++            ip = getattr(ip, "ipv4_mapped", None) or ip
++            if not ip.is_global or ip.is_multicast:
++                return False
++        return bool(infos)
++    except (OSError, ValueError):
+         return False
+-    if not host or host.endswith(".local") or host.endswith(".internal"):
+-        return False
+-    return not BLOCKED_HOST_RE.match(host)
++
++
++async def fetch_link(url: str):
++    async with httpx.AsyncClient(timeout=120, follow_redirects=False) as client:
++        for _hop in range(6):
++            if not await url_allowed(url):
++                raise GeminiError("هذا الرابط مو مسموح أو ما ينفتح.")
++            async with client.stream(
++                "GET", url, headers={"User-Agent": "Mozilla/5.0 (AI ADM bot)"}
++            ) as r:
++                if r.is_redirect and r.headers.get("location"):
++                    url = urllib.parse.urljoin(url, r.headers["location"])
++                    continue
++                data = bytearray()
++                async for piece in r.aiter_bytes():
++                    data += piece
++                    if len(data) > MAX_LINK_BYTES:
++                        raise GeminiError("الملف بالرابط أكبر من 18 ميغا.")
++                return r.status_code, r.headers, bytes(data)
++    raise GeminiError("الرابط بيه تحويلات هواية.")
+ 
+ 
+ async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
+     msg = update.message
+     chat_id = msg.chat_id
+-    if not url_allowed(url):
+-        await msg.reply_text("هذا الرابط مو مسموح (عنوان داخلي).")
+-        return
+     await msg.reply_text("⏳ أنزّل الرابط وأقراه...")
+     try:
+-        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+-            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0 (AI ADM bot)"})
++        status, headers, data = await fetch_link(url)
+     except Exception as e:
+         await msg.reply_text(f"ما كدرت أنزّل الرابط: {e}")
+         return
+-    if r.status_code != 200:
+-        await msg.reply_text(f"الرابط ردّ ({r.status_code}) — تأكد إنه صحيح ومفتوح.")
+-        return
+-    data = r.content
+-    if len(data) > 18 * 1024 * 1024:
+-        await msg.reply_text("الملف بالرابط أكبر من 18 ميغا.")
+-        return
+-    ctype = (r.headers.get("content-type") or "").lower()
++    if status != 200:
++        await msg.reply_text(f"الرابط ردّ ({status}) — تأكد إنه صحيح ومفتوح.")
++        return
++    ctype = (headers.get("content-type") or "").lower()
+     name = urllib.parse.unquote(url.split("?")[0].rstrip("/").split("/")[-1]) or "link"
+     if "pdf" in ctype or data[:4] == b"%PDF":
+         fname = name if name.lower().endswith(".pdf") else name + ".pdf"
+@@ -3092,20 +3194,24 @@
+     else:
+         fname = name
+     try:
+-        text = extract_text(fname, data)
++        text = await asyncio.to_thread(extract_text, fname, data)
+     except Exception as e:
+         await msg.reply_text(f"ما كدرت أقرا الرابط: {e}")
+         return
+     if not text.strip():
+         await msg.reply_text("الرابط ما بيه نص أقراه.")
+         return
++    if len(text) > MAX_DOC_CHARS:
++        await msg.reply_text(
++            f"⚠️ الملف طويل جداً: راح أقرا أول {MAX_DOC_CHARS * 100 // len(text)}% منه فقط. قسّمه حتى ما يضيع شي."
++        )
+     clipped = text[:MAX_DOC_CHARS]
+     DOC_CACHE[chat_id] = clipped
+     COND_CACHE.pop(chat_id, None)
+     if len(DOC_CACHE) > 50:
+         DOC_CACHE.pop(next(iter(DOC_CACHE)))
+     try:
+-        RICH_CACHE[chat_id] = extract_doc_blocks(fname, data)
++        RICH_CACHE[chat_id] = await asyncio.to_thread(extract_doc_blocks, fname, data)
+         if len(RICH_CACHE) > 20:
+             RICH_CACHE.pop(next(iter(RICH_CACHE)))
+     except Exception:
+@@ -3619,10 +3725,11 @@
+     cell_head = ParagraphStyle("ch", parent=cell, textColor=colors.HexColor("#FFFFFF"))
+     capst = ParagraphStyle("cap", parent=styles["BodyText"], fontName=font, alignment=2,
+                            fontSize=9, leading=14, textColor=colors.HexColor("#666666"))
++    W = A4[0] - 3.8 * cm - 12
+     story = []
+     for kind, val in blocks:
+         if kind in ("h1", "h2", "h3", "p"):
+-            story.append(Paragraph(shape(esc(str(val))) if ok else str(val), st[kind]))
++            story.append(Paragraph(rtl_markup(str(val), st[kind], W - 14), st[kind]))
+             story.append(Spacer(1, 3 if kind == "p" else 6))
+         elif kind == "img":
+             blob, cap = (val if isinstance(val, tuple) else (val, ""))
+@@ -3636,7 +3743,7 @@
+                     w = h * iw / ih
+                 story.append(RLImage(ImageReader(io.BytesIO(blob)), width=w, height=h))
+                 if cap:
+-                    story.append(Paragraph(shape(esc(str(cap))) if ok else str(cap), capst))
++                    story.append(Paragraph(rtl_markup(str(cap), capst, W - 14), capst))
+                 story.append(Spacer(1, 8))
+             except Exception:
+                 pass
+@@ -3646,11 +3753,11 @@
+             data = []
+             for ri, r in enumerate(rows):
+                 data.append([
+-                    Paragraph(shape(esc(r[c])) if c < len(r) and r[c] else "",
++                    Paragraph(rtl_markup(r[c], cell_head if ri == 0 else cell, W / ncol - 16) if c < len(r) and r[c] else "",
+                               cell_head if ri == 0 else cell)
+                     for c in range(ncol)
+                 ])
+-            tbl = Table(data, repeatRows=1)
++            tbl = Table(data, colWidths=[W / ncol] * ncol, repeatRows=1)
+             tbl.setStyle(TableStyle([
+                 ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#9AA7B4")),
+                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
+@@ -3674,7 +3781,10 @@
+ 
+     doc = SimpleDocTemplate(path, pagesize=A4, rightMargin=1.9 * cm, leftMargin=1.9 * cm,
+                             topMargin=1.7 * cm, bottomMargin=1.7 * cm)
+-    doc.build(story or [Spacer(1, 10)], onFirstPage=_pagenum, onLaterPages=_pagenum)
++    async with PDF_LOCK:
++        await asyncio.to_thread(
++            doc.build, story or [Spacer(1, 10)], onFirstPage=_pagenum, onLaterPages=_pagenum
++        )
+     return path
+ 
+ 
+@@ -3731,7 +3841,7 @@
+ 
+ 
+ async def _send_docx(msg, notes: str, filename: str, caption: str) -> None:
+-    path = build_docx(notes)
++    path = await asyncio.to_thread(build_docx, notes)
+     try:
+         await _reply_document(msg, path, filename, caption)
+     finally:
+@@ -3809,7 +3919,12 @@
+         condensed = COND_CACHE.get(chat_id)
+         if not condensed:
+             await _set_menu_text(msg, "⏳ الملف طويل — أقسّمه وألخّص كل جزء...")
+-            condensed = await condense_text(chat_id, text)
++            try:
++                condensed = await condense_text(chat_id, text)
++            except GeminiError as e:
++                record_error("doc-chunk", str(e))
++                await msg.reply_text(str(e))
++                return
+             COND_CACHE[chat_id] = condensed
+         text = condensed
+     lang = DOC_LANG.get(chat_id, "ar")
+@@ -3842,7 +3957,7 @@
+             return
+         blocks = parse_img_markers(notes, imgs)
+         try:
+-            path = build_rich_docx(blocks)
++            path = await asyncio.to_thread(build_rich_docx, blocks)
+             try:
+                 await _reply_document(msg, path, "AI_ADM_Smart.docx",
+                                       "النسخة المحسّنة بالذكاء الاصطناعي + صور الملف ✨")
+@@ -3865,7 +3980,7 @@
+                 path = await build_rich_pdf(blocks)
+                 fname, cap = "AI_ADM_Rich.pdf", "النسخة المنسقة PDF جاهزة 🖼"
+             else:
+-                path = build_rich_docx(blocks)
++                path = await asyncio.to_thread(build_rich_docx, blocks)
+                 fname, cap = "AI_ADM_Rich.docx", "النسخة المنسقة Word جاهزة 🖼"
+             try:
+                 await _reply_document(msg, path, fname, cap)
+@@ -3968,7 +4083,7 @@
+     try:
+         tg_file = await context.bot.get_file(doc.file_id)
+         data = bytes(await tg_file.download_as_bytearray())
+-        text = extract_text(doc.file_name or "", data)
++        text = await asyncio.to_thread(extract_text, doc.file_name or "", data)
+     except Exception as e:
+         record_error("document", str(e))
+         await msg.reply_text(f"ما كدرت أقرا الملف: {e}")
+@@ -3976,13 +4091,17 @@
+     if not text.strip():
+         await msg.reply_text("الملف ما بيه نص أقراه (يمكن صور ممسوحة).")
+         return
++    if len(text) > MAX_DOC_CHARS:
++        await msg.reply_text(
++            f"⚠️ الملف طويل جداً: راح أقرا أول {MAX_DOC_CHARS * 100 // len(text)}% منه فقط. قسّمه حتى ما يضيع شي."
++        )
+     clipped = text[:MAX_DOC_CHARS]
+     DOC_CACHE[msg.chat_id] = clipped
+     COND_CACHE.pop(msg.chat_id, None)
+     if len(DOC_CACHE) > 50:
+         DOC_CACHE.pop(next(iter(DOC_CACHE)))
+     try:
+-        RICH_CACHE[msg.chat_id] = extract_doc_blocks(doc.file_name or "", data)
++        RICH_CACHE[msg.chat_id] = await asyncio.to_thread(extract_doc_blocks, doc.file_name or "", data)
+         if len(RICH_CACHE) > 20:
+             RICH_CACHE.pop(next(iter(RICH_CACHE)))
+     except Exception:
+@@ -4079,7 +4198,7 @@
+         raise SystemExit("TELEGRAM_BOT_TOKEN is not set")
+     if not GEMINI_API_KEY:
+         raise SystemExit("GEMINI_API_KEY is not set")
+-    app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
++    app = Application.builder().token(BOT_TOKEN).post_init(_post_init).concurrent_updates(PerChatProcessor()).build()
+     app.add_error_handler(on_error)
+     app.add_handler(CallbackQueryHandler(on_callback))
+     app.add_handler(CommandHandler("start", cmd_start))
