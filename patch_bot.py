@@ -154,7 +154,7 @@ def parse_when(token: str):'''
         old_end = '''            await q.message.reply_text(
                 f"🏁 خلص الاختبار — نتيجتك {st['score']} من {len(st['qs'])}"
             )'''
-        new_end = '''            tail = "" if st["score"] == len(st["qs"]) else "\nأخطاؤك محفوظة — اكتب /review ونراجعها سوا"
+        new_end = '''            tail = "" if st["score"] == len(st["qs"]) else (chr(10) + "أخطاؤك محفوظة — اكتب /review ونراجعها سوا")
             await q.message.reply_text(
                 f"🏁 خلص الاختبار — نتيجتك {st['score']} من {len(st['qs'])}" + tail
             )'''
@@ -199,7 +199,7 @@ async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
         h1 = "• /progress: تقدمك في الاختبارات ونقاط الضعف"
         if h1 in code and "/review:" not in code:
-            code = code.replace(h1, "• /review: يراجعك بأسئلة كنت غلط بيها\n" + h1)
+            code = code.replace(h1, "• /review: يراجعك بأسئلة كنت غلط بيها" + chr(10) + h1)
             changed = True
         h2 = "• /save نص (أو رُدّ على رسالة): يحفظ ملخص؛ /notes يعرض ملخصاتك"
         if h2 in code:
@@ -329,10 +329,14 @@ async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) 
 
         code += "\n" + FIX2_MARK + "\n"
 
-    compile(code, path, "exec")
+    try:
+        compile(code, path, "exec")
+    except SyntaxError as exc:
+        print("patch_bot: FAILED syntax: %s" % exc)
+        return 1
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(code)
-    print("patch_bot: ok, changed=%s, size=%d" % (changed, len(code)))
+    print("patch_bot: ok, changed=%s, size=%d, review=%s, fixes2=%s" % (changed, len(code), "cmd_review" in code, FIX2_MARK in code))
     return 0
 
 if __name__ == "__main__":
