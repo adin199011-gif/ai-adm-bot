@@ -35,6 +35,13 @@ jobs:
         run: python apply_patch.py
       - name: Apply update patch 2
         run: python apply_patch.py next2.patch
+      - name: Commit assembled bot.py
+        run: |
+          git config user.email "actions@users.noreply.github.com"
+          git config user.name "ai-adm-bot"
+          git add bot.py
+          git diff --cached --quiet || git commit -m "bot.py: full assembled file"
+          git push || true
       - name: Run bot
         env:
           TZ: Asia/Baghdad
