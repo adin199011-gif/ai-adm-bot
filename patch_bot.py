@@ -1,12 +1,14 @@
-"""Idempotent patches applied to bot.py before each run.
+"""Idempotent text patches applied to bot.py before each run.
 
-Removes duplicated blocks, blocks banned users, saves wrong quiz answers
-and adds /review and /note.
+Keeps the repo's bot.py untouched on disk between runs and fixes/extends it
+at startup: removes duplicated blocks, enforces bans, adds /review and /note,
+and applies the second round of fixes (quiz answers, pdf routing, long replies,
+Arabic letters, link guard).
 """
 import sys
 
 PATCH_MARK = "# patched: ban+review"
-
+FIX2_MARK = "# patched: fixes2"
 
 def main():
     path = "bot.py"
@@ -22,6 +24,7 @@ def main():
         changed = True
 
     if PATCH_MARK not in code:
+        # 2) bans block banned users from every handler
         old_allowed = '''def allowed(update: Update) -> bool:
     if not ALLOWED_USER_IDS:
         return True
@@ -56,6 +59,7 @@ async def deny(update: Update) -> None:
             code = code.replace(old_allowed, new_allowed)
             changed = True
 
+        # 3) wrong-answer store
         helpers = '''
 
 
@@ -127,6 +131,7 @@ def parse_when(token: str):'''
             code = code.replace("\n\ndef parse_when(token: str):", helpers, 1)
             changed = True
 
+        # 4) callback ignores banned users
         old_cb = '''    data = q.data or ""
     if data.startswith("qa:"):'''
         new_cb = '''    data = q.data or ""
@@ -137,6 +142,7 @@ def parse_when(token: str):'''
             code = code.replace(old_cb, new_cb)
             changed = True
 
+        # 5) save wrong answers at the end of a quiz
         old_fin = '''                add_result(uid, st.get("topic") or "عام", st["score"], len(st["qs"]))'''
         new_fin = '''                add_result(uid, st.get("topic") or "عام", st["score"], len(st["qs"]))
                 if st.get("wrong"):
@@ -156,6 +162,7 @@ def parse_when(token: str):'''
             code = code.replace(old_end, new_end)
             changed = True
 
+        # 6) /review command
         anchor = '''    QUIZ_STATE[msg.chat_id] = {"qs": qs, "i": 0, "score": 0, "topic": topic[:80]}
     await msg.reply_text(f"🎯 اختبار {len(qs)} أسئلة — اختر الجواب من الأزرار")
     await send_quiz_question(context, msg.chat_id, QUIZ_STATE[msg.chat_id])
@@ -201,12 +208,132 @@ async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
         code += "\n" + PATCH_MARK + "\n"
 
+    if FIX2_MARK not in code:
+        # 7) parse_quiz: accept "الإجابة الصحيحة: ج" and drop questions with no answer
+        old_re = '''        ma = re.match(
+            r"^(?:الإجابة|الجواب|الحل|Answer|Correct)\\s*[:：]?\\s*[\\(\\[]?([أ-دA-D])[\\)\\]]?",
+            line,
+            re.I,
+        )'''
+        new_re = '''        ma = re.match(
+            r"^(?:الإجابة|الجواب|الحل|Answer|Correct)(?:\\s+(?:الصحيحة|الصحيح|answer))?"
+            r"\\s*[:：]?\\s*[\\(\\[]?([أ-دA-D])(?![\\w])",
+            line,
+            re.I,
+        )'''
+        if code.count(old_re) == 1:
+            code = code.replace(old_re, new_re)
+            changed = True
+
+        old_good = '''    good = []
+    for q in qs:
+        if len(q["opts"]) >= 2:
+            if q["ans"] is None or q["ans"] >= len(q["opts"]):
+                q["ans"] = 0
+            good.append(q)
+    return good'''
+        new_good = '''    good = []
+    for q in qs:
+        if len(q["opts"]) >= 2 and q["ans"] is not None and q["ans"] < len(q["opts"]):
+            good.append(q)
+    return good'''
+        if code.count(old_good) == 1:
+            code = code.replace(old_good, new_good)
+            changed = True
+
+        # 8) pdf routing bug: "and not is_image_request" was inside any()
+        old_pdf = '''    if "pdf" in low and any(
+        k in text
+        for k in ("ملخص", "ملف", "سوي", "سويلي", "اعمل", "اعملي", "اريد", "أريد", "طلع", "حول")
+        and not is_image_request(text)
+    ):'''
+        new_pdf = '''    if (
+        "pdf" in low
+        and not is_image_request(text)
+        and any(
+            k in text
+            for k in ("ملخص", "ملف", "سوي", "سويلي", "اعمل", "اعملي", "اريد", "أريد", "طلع", "حول")
+        )
+    ):'''
+        if code.count(old_pdf) == 1:
+            code = code.replace(old_pdf, new_pdf)
+            changed = True
+
+        # 9) fix_arabic_letters: space instead of deleting the letter
+        old_fix = '''def fix_arabic_letters(text: str) -> str:
+    return _LATIN_IN_AR.sub("", text)'''
+        new_fix = '''def fix_arabic_letters(text: str) -> str:
+    out = _LATIN_IN_AR.sub(" ", text)
+    return re.sub(r"[ \\t]{2,}", " ", out)'''
+        if code.count(old_fix) == 1:
+            code = code.replace(old_fix, new_fix)
+            changed = True
+
+        # 10) long replies split (Telegram limit is 4096)
+        helper = '''async def reply_long(msg, text: str) -> None:
+    text = text or ""
+    if len(text) <= 3990:
+        await msg.reply_text(text)
+        return
+    for i in range(0, len(text), 3990):
+        part = text[i:i + 3990]
+        if i:
+            await asyncio.sleep(0.3)
+        await msg.reply_text(part)
+
+
+async def typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:'''
+        if "async def reply_long" not in code and code.count("async def typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:") == 1:
+            code = code.replace(
+                "async def typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:", helper, 1
+            )
+            changed = True
+        if code.count("    await msg.reply_text(answer)\n") >= 1:
+            code = code.replace("    await msg.reply_text(answer)\n", "    await reply_long(msg, answer)\n")
+            changed = True
+
+        # 11) link guard: no localhost/private addresses in links
+        guard = '''BLOCKED_HOST_RE = re.compile(
+    r"^(localhost|127\\.|10\\.|192\\.168\\.|169\\.254\\.|0\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|\\[?::1\\]?)",
+    re.I,
+)
+
+
+def url_allowed(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    if not host or host.endswith(".local") or host.endswith(".internal"):
+        return False
+    return not BLOCKED_HOST_RE.match(host)
+
+
+async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:'''
+        old_link = "async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:"
+        if "def url_allowed" not in code and code.count(old_link) == 1:
+            code = code.replace(old_link, guard, 1)
+            changed = True
+        old_link_body = '''    msg = update.message
+    chat_id = msg.chat_id
+    await msg.reply_text("⏳ أنزّل الرابط وأقراه...")'''
+        new_link_body = '''    msg = update.message
+    chat_id = msg.chat_id
+    if not url_allowed(url):
+        await msg.reply_text("هذا الرابط مو مسموح (عنوان داخلي).")
+        return
+    await msg.reply_text("⏳ أنزّل الرابط وأقراه...")'''
+        if code.count(old_link_body) == 1:
+            code = code.replace(old_link_body, new_link_body)
+            changed = True
+
+        code += "\n" + FIX2_MARK + "\n"
+
     compile(code, path, "exec")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(code)
     print("patch_bot: ok, changed=%s, size=%d" % (changed, len(code)))
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
