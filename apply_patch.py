@@ -7,7 +7,6 @@ compares lines ignoring trailing whitespace.
 import re
 import sys
 
-PATCH = "next.patch"
 TARGET = "bot.py"
 
 
@@ -50,7 +49,8 @@ def find_block(src, block, hint):
 def main():
     with open(TARGET, encoding="utf-8") as fh:
         src = fh.read().splitlines()
-    with open(PATCH, encoding="utf-8") as fh:
+    patch = sys.argv[1] if len(sys.argv) > 1 else "next.patch"
+    with open(patch, encoding="utf-8") as fh:
         hunks = parse_hunks(fh.read())
     applied = 0
     skipped = 0

@@ -33,6 +33,8 @@ jobs:
         run: python patch_bot.py
       - name: Apply update patch
         run: python apply_patch.py
+      - name: Apply update patch 2
+        run: python apply_patch.py next2.patch
       - name: Run bot
         env:
           TZ: Asia/Baghdad
