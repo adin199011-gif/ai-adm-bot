@@ -10,9 +10,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import ipaddress
 import logging
 import os
 import re
+import socket
 import sqlite3
 import tempfile
 import time
@@ -24,6 +26,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMa
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
+    BaseUpdateProcessor,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -93,7 +96,8 @@ _LATIN_IN_AR = re.compile(rf"(?<=[{_AR}])[A-Za-z](?=[{_AR}])")
 
 
 def fix_arabic_letters(text: str) -> str:
-    return _LATIN_IN_AR.sub("", text)
+    out = _LATIN_IN_AR.sub(" ", text)
+    return re.sub(r"[ \t]{2,}", " ", out)
 
 
 def repair_mojibake(text: str) -> str:
@@ -122,11 +126,12 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
 • /model: اختيار النموذج (تلقائي / Gemini / Groq / Cloudflare)
 • /id: يعرض رقم حسابك
 • /quiz موضوع: اختبار تفاعلي بالأزرار — تصحيح فوري ودرجة
+• /review: يراجعك بأسئلة كنت غلط بيها
 • /progress: تقدمك في الاختبارات ونقاط الضعف
 • /say نص (أو /say سمعني سورة الفاتحة): يرد عليك برسالة صوتية
 • /translate نص: ترجمة (أو /translate en نص)
 • /poll سؤال | خيار1 | خيار2: استفتاء بالأزرار
-• /save نص (أو رُدّ على رسالة): يحفظ ملخص؛ /notes يعرض ملخصاتك
+• /save أو /note نص (أو رُدّ على رسالة): يحفظ ملخص؛ /notes يعرض ملخصاتك
 • /remind 30m نص: تذكير؛ /reminders يعرض تذكيراتك
 • أرسل رسالة صوتية وراح أفهمها وأرد عليك
 • /stats و /users و /chat و /logs و /topics و /ban و /unban (للمالك)
@@ -208,7 +213,8 @@ def parse_quiz(text: str) -> list[dict]:
         if not line:
             continue
         ma = re.match(
-            r"^(?:الإجابة|الجواب|الحل|Answer|Correct)\s*[:：]?\s*[\(\[]?([أ-دA-D])[\)\]]?",
+            r"^(?:الإجابة|الجواب|الحل|Answer|Correct)(?:\s+(?:الصحيحة|الصحيح|answer))?"
+            r"\s*[:：]?\s*[\(\[]?([أ-دA-D])(?![\w])",
             line,
             re.I,
         )
@@ -226,9 +232,7 @@ def parse_quiz(text: str) -> list[dict]:
             qs.append(cur)
     good = []
     for q in qs:
-        if len(q["opts"]) >= 2:
-            if q["ans"] is None or q["ans"] >= len(q["opts"]):
-                q["ans"] = 0
+        if len(q["opts"]) >= 2 and q["ans"] is not None and q["ans"] < len(q["opts"]):
             good.append(q)
     return good
 
@@ -296,6 +300,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if q is None:
         return
     data = q.data or ""
+    if update.effective_user is not None and not allowed(update):
+        return
     if data.startswith("qa:"):
         await q.answer()
         chat_id = q.message.chat_id
@@ -334,10 +340,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             try:
                 uid = update.effective_user.id if update.effective_user else chat_id
                 add_result(uid, st.get("topic") or "عام", st["score"], len(st["qs"]))
+                if st.get("wrong"):
+                    save_wrong(uid, st.get("topic") or "عام", st["wrong"])
             except Exception:
                 log.exception("save result failed")
+            tail = "" if st["score"] == len(st["qs"]) else (chr(10) + "أخطاؤك محفوظة — اكتب /review ونراجعها سوا")
             await q.message.reply_text(
-                f"🏁 خلص الاختبار — نتيجتك {st['score']} من {len(st['qs'])}"
+                f"🏁 خلص الاختبار — نتيجتك {st['score']} من {len(st['qs'])}" + tail
             )
             QUIZ_STATE.pop(chat_id, None)
         return
@@ -999,6 +1008,70 @@ def topics_text() -> str:
     return "\n".join(lines)[:3900]
 
 
+
+def _wrong_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS wrongq ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, topic TEXT, "
+        "payload TEXT NOT NULL, ts REAL NOT NULL)"
+    )
+
+
+def save_wrong(user_id: int, topic: str, qs: list) -> None:
+    import json
+
+    try:
+        conn = _db()
+        try:
+            _wrong_db(conn)
+            conn.execute(
+                "INSERT INTO wrongq (user_id, topic, payload, ts) VALUES (?, ?, ?, ?)",
+                (user_id, (topic or "عام")[:120], json.dumps(qs, ensure_ascii=False), time.time()),
+            )
+            conn.execute(
+                "DELETE FROM wrongq WHERE id NOT IN (SELECT id FROM wrongq ORDER BY id DESC LIMIT 300)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        log.exception("save_wrong failed")
+
+
+def pop_wrong(user_id: int, limit: int = 5) -> list:
+    import json
+
+    out: list = []
+    used: list = []
+    conn = _db()
+    try:
+        _wrong_db(conn)
+        rows = conn.execute(
+            "SELECT id, payload FROM wrongq WHERE user_id = ? ORDER BY id DESC LIMIT 20",
+            (user_id,),
+        ).fetchall()
+        for rid, payload in rows:
+            try:
+                qs = json.loads(payload)
+            except Exception:
+                continue
+            for q in qs:
+                if len(out) < limit and isinstance(q, dict) and q.get("opts"):
+                    out.append(q)
+                    if rid not in used:
+                        used.append(rid)
+            if len(out) >= limit:
+                break
+        if used:
+            conn.execute(
+                "DELETE FROM wrongq WHERE id IN (%s)" % ",".join("?" * len(used)), tuple(used)
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return out
+
+
 def parse_when(token: str):
     token = token.lower().strip()
     try:
@@ -1169,7 +1242,10 @@ async def _gemini_call(
         if data.get("candidates"):
             reason = data["candidates"][0].get("finishReason", "")
         raise GeminiError(f"ما وصلني رد من الموديل. {reason}".strip())
-    return repair_mojibake(fix_arabic_letters(strip_md(text)))
+    out = repair_mojibake(fix_arabic_letters(strip_md(text)))
+    if data["candidates"][0].get("finishReason") == "MAX_TOKENS":
+        out += "\n\n⚠️ تنبيه: الرد انقطع لأنه وصل الحد الأقصى، فهو ناقص."
+    return out
 
 
 async def gemini_generate(
@@ -1213,6 +1289,29 @@ async def gemini_generate(
 
 
 COND_CACHE: dict[int, str] = {}
+PDF_LOCK = asyncio.Lock()
+
+
+class PerChatProcessor(BaseUpdateProcessor):
+    """Different chats run concurrently; updates of one chat run one by one."""
+
+    def __init__(self) -> None:
+        super().__init__(max_concurrent_updates=256)
+        self._locks: dict[int, asyncio.Lock] = {}
+
+    async def do_process_update(self, update, coroutine) -> None:
+        chat = getattr(update, "effective_chat", None)
+        if chat is None:
+            await coroutine
+            return
+        async with self._locks.setdefault(chat.id, asyncio.Lock()):
+            await coroutine
+
+    async def initialize(self) -> None:
+        pass
+
+    async def shutdown(self) -> None:
+        pass
 
 CHUNK_PROMPT = (
     "هذا جزء {i} من {n} من ملف دراسي. لخّص هذا الجزء تلخيصاً كاملاً ومركزاً "
@@ -1221,36 +1320,47 @@ CHUNK_PROMPT = (
 )
 
 
+def split_chunks(text: str, size: int = CHUNK_CHARS) -> list[str]:
+    """Split on line/word boundaries; also handles one very long line."""
+    chunks: list[str] = []
+    while len(text) > size:
+        cut = text.rfind("\n", 0, size)
+        if cut < size // 2:
+            cut = text.rfind(" ", 0, size)
+        if cut < size // 2:
+            cut = size
+        chunks.append(text[:cut])
+        text = text[cut:]
+    if text.strip():
+        chunks.append(text)
+    return chunks
+
+
 async def condense_text(chat_id, text: str) -> str:
-    """Split a long file into parts, summarize each, and join them."""
+    """Summarize a long file part by part. Fails loudly if any part fails."""
     if len(text) <= CHUNK_CHARS:
         return text
-    chunks: list[str] = []
-    cur: list[str] = []
-    size = 0
-    for line in text.splitlines():
-        if size + len(line) + 1 > CHUNK_CHARS and cur:
-            chunks.append("\n".join(cur))
-            cur = []
-            size = 0
-        cur.append(line)
-        size += len(line) + 1
-    if cur:
-        chunks.append("\n".join(cur))
+    chunks = split_chunks(text)
     parts: list[str] = []
     n = len(chunks)
     for i, ch in enumerate(chunks, 1):
-        try:
-            s = await gemini_generate(
-                [{"role": "user", "parts": [{"text": CHUNK_PROMPT.format(i=i, n=n) + ch}]}],
-                max_tokens=2500,
-                chat_id=chat_id,
-            )
-        except Exception as e:
-            log.warning("chunk %s/%s failed: %s", i, n, e)
-            s = ch[:4000]
+        for attempt in range(3):
+            try:
+                s = await gemini_generate(
+                    [{"role": "user", "parts": [{"text": CHUNK_PROMPT.format(i=i, n=n) + ch}]}],
+                    max_tokens=4000,
+                    chat_id=chat_id,
+                )
+                break
+            except Exception as e:
+                log.warning("chunk %s/%s attempt %s failed: %s", i, n, attempt + 1, e)
+                if attempt == 2:
+                    raise GeminiError(
+                        f"فشل تلخيص الجزء {i} من {n}، فما طلعت ملخص ناقص. جرّب مرة ثانية بعد شوية."
+                    ) from e
+                await asyncio.sleep(5 * (attempt + 1))
         parts.append(f"[الجزء {i}]\n{s}")
-    return "\n\n".join(parts)[:MAX_TEXT_CHARS]
+    return "\n\n".join(parts)
 
 
 VISION_REFUSAL_HINTS = (
@@ -1710,6 +1820,37 @@ async def _ensure_pdf_bold() -> bool:
     )
 
 
+def rtl_markup(text: str, style, width: float) -> str:
+    """Wrap in logical order first, then reshape/reorder each line separately."""
+    def esc(s: str) -> str:
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+    except ImportError:
+        return esc(text)
+    if not re.search(r"[\u0600-\u06FF]", text):
+        return esc(text)
+
+    def visual(s: str) -> str:
+        return get_display(arabic_reshaper.reshape(s), base_dir="R")
+
+    lines: list[str] = []
+    cur = ""
+    for word in text.split():
+        cand = f"{cur} {word}" if cur else word
+        if cur and stringWidth(visual(cand), style.fontName, style.fontSize) > width:
+            lines.append(cur)
+            cur = word
+        else:
+            cur = cand
+    if cur:
+        lines.append(cur)
+    return "<br/>".join(esc(visual(x)) for x in lines)
+
+
 async def build_pdf(notes: str) -> str:
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
@@ -1754,6 +1895,7 @@ async def build_pdf(notes: str) -> str:
     cell_head = ParagraphStyle(
         "ch", parent=cell, textColor=colors.HexColor("#FFFFFF")
     )
+    W = A4[0] - 4 * cm - 12
     story = []
     lines = notes.splitlines()
     i = 0
@@ -1775,11 +1917,11 @@ async def build_pdf(notes: str) -> str:
                 data = []
                 for ri, r in enumerate(rows):
                     data.append([
-                        Paragraph(shape(esc(r[c])) if c < len(r) and r[c] else "",
+                        Paragraph(rtl_markup(r[c], cell_head if ri == 0 else cell, W / ncol - 16) if c < len(r) and r[c] else "",
                                   cell_head if ri == 0 else cell)
                         for c in range(ncol)
                     ])
-                tbl = Table(data, repeatRows=1)
+                tbl = Table(data, colWidths=[W / ncol] * ncol, repeatRows=1)
                 tbl.setStyle(
                     TableStyle(
                         [
@@ -1797,17 +1939,18 @@ async def build_pdf(notes: str) -> str:
             continue
         if line.startswith("#"):
             lvl = min(len(line) - len(line.lstrip("#")), 3)
-            plain = esc(line.lstrip("#").strip())
-            story.append(Paragraph(shape(plain) if ok else plain, heading if lvl == 1 else heading2))
+            hs = heading if lvl == 1 else heading2
+            story.append(Paragraph(rtl_markup(line.lstrip("#").strip(), hs, W - 14), hs))
         else:
-            safe = shape(esc(line)) if ok else line
+            safe = rtl_markup(line, body, W - 14)
             story.append(Paragraph(safe, body))
         story.append(Spacer(1, 4))
         i += 1
     fd, path = tempfile.mkstemp(suffix=".pdf")
     os.close(fd)
     doc = SimpleDocTemplate(path, pagesize=A4, rightMargin=2 * cm, leftMargin=2 * cm)
-    doc.build(story or [Spacer(1, 10)])
+    async with PDF_LOCK:
+        await asyncio.to_thread(doc.build, story or [Spacer(1, 10)])
     return path
 
 
@@ -1915,9 +2058,10 @@ async def _build_pdf_pro(notes: str, title: str = "") -> str:
                 break
     doc_title = doc_title or "ملخص"
 
+    W = A4[0] - 3.8 * cm - 12
     story: list = []
     story.append(Spacer(1, 6 * cm))
-    story.append(Paragraph(shape(esc(doc_title)) if ok else esc(doc_title), cover_title))
+    story.append(Paragraph(rtl_markup(doc_title, cover_title, W - 14), cover_title))
     story.append(Spacer(1, 0.8 * cm))
     story.append(Paragraph(shape(esc("ملزمة دراسية • AI ADM")) if ok else "AI ADM", cover_sub))
     story.append(Spacer(1, 0.3 * cm))
@@ -1950,11 +2094,11 @@ async def _build_pdf_pro(notes: str, title: str = "") -> str:
                 data = []
                 for ri, r in enumerate(rows):
                     data.append([
-                        Paragraph(shape(esc(r[c])) if c < len(r) and r[c] else "",
+                        Paragraph(rtl_markup(r[c], cell_head if ri == 0 else cell, W / ncol - 16) if c < len(r) and r[c] else "",
                                   cell_head if ri == 0 else cell)
                         for c in range(ncol)
                     ])
-                tbl = Table(data, repeatRows=1)
+                tbl = Table(data, colWidths=[W / ncol] * ncol, repeatRows=1)
                 tbl.setStyle(TableStyle([
                     ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#9AA7B4")),
                     ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F3A5F")),
@@ -1969,13 +2113,14 @@ async def _build_pdf_pro(notes: str, title: str = "") -> str:
         if line.startswith("#"):
             lvl = min(len(line) - len(line.lstrip("#")), 3)
             plain = esc(line.lstrip("#").strip())
-            para = Paragraph(shape(plain) if ok else plain, {1: h1, 2: h2, 3: h3}[lvl])
-            para._toc_text = shape(plain) if ok else plain
+            hs = {1: h1, 2: h2, 3: h3}[lvl]
+            para = Paragraph(rtl_markup(line.lstrip("#").strip(), hs, W - 14), hs)
+            para._toc_text = esc(shape(line.lstrip("#").strip())) if ok else plain
             para._toc_level = lvl - 1
             story.append(para)
             story.append(Spacer(1, 2))
         else:
-            safe = shape(esc(line)) if ok else esc(line)
+            safe = rtl_markup(line, bullet if line.startswith("•") else body, W - 24)
             story.append(Paragraph(safe, bullet if line.startswith("•") else body))
         i += 1
 
@@ -2003,7 +2148,10 @@ async def _build_pdf_pro(notes: str, title: str = "") -> str:
         path, pagesize=A4, rightMargin=1.9 * cm, leftMargin=1.9 * cm,
         topMargin=1.7 * cm, bottomMargin=1.8 * cm,
     )
-    doc.multiBuild(story or [Spacer(1, 10)], onFirstPage=_pagenum, onLaterPages=_pagenum)
+    async with PDF_LOCK:
+        await asyncio.to_thread(
+            doc.multiBuild, story or [Spacer(1, 10)], onFirstPage=_pagenum, onLaterPages=_pagenum
+        )
     return path
 
 
@@ -2012,13 +2160,17 @@ async def _build_pdf_pro(notes: str, title: str = "") -> str:
 # --------------------------------------------------------------------------
 
 def allowed(update: Update) -> bool:
+    user = update.effective_user
+    if user is not None and is_banned(user.id):
+        return False
     if not ALLOWED_USER_IDS:
         return True
-    user = update.effective_user
     return user is not None and user.id in ALLOWED_USER_IDS
 
 
 async def deny(update: Update) -> None:
+    if update.effective_user is not None and is_banned(update.effective_user.id):
+        return
     if update.message:
         await update.message.reply_text(
             f"هذا البوت خاص. رقم حسابك: {update.effective_user.id if update.effective_user else '؟'}"
@@ -2125,6 +2277,18 @@ async def describe_image_for_prompt(
         [{"role": "user", "parts": parts}], max_tokens=500, chat_id=None
     )
     return (desc or "").strip()
+
+
+async def reply_long(msg, text: str) -> None:
+    text = text or ""
+    if len(text) <= 3990:
+        await msg.reply_text(text)
+        return
+    for i in range(0, len(text), 3990):
+        part = text[i:i + 3990]
+        if i:
+            await asyncio.sleep(0.3)
+        await msg.reply_text(part)
 
 
 async def typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
@@ -2447,6 +2611,23 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await send_quiz_question(context, msg.chat_id, QUIZ_STATE[msg.chat_id])
 
 
+async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    msg = update.message
+    uid = update.effective_user.id
+    qs = pop_wrong(uid, 5)
+    if not qs:
+        await msg.reply_text(
+            "ما عندك أخطاء محفوظة. أي اختبار تخلصه بأخطاء تنحفظ تلقائياً، وبعدين /review يراجعك بيها."
+        )
+        return
+    QUIZ_STATE[msg.chat_id] = {"qs": qs, "i": 0, "score": 0, "topic": "مراجعة الأخطاء"}
+    await msg.reply_text(f"🔁 نراجع أخطاءك — {len(qs)} أسئلة كنت غلط بيها")
+    await send_quiz_question(context, msg.chat_id, QUIZ_STATE[msg.chat_id])
+
+
 async def cmd_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -2563,7 +2744,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         record_error("voice", str(e))
         await msg.reply_text(f"ما كدرت أفهم التسجيل: {e}")
         return
-    await msg.reply_text(answer)
+    await reply_long(msg, answer)
 
 
 async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2683,7 +2864,7 @@ async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     add_history(msg.chat_id, "user", "/exam " + topic[:200])
     add_history(msg.chat_id, "model", notes[:2000])
     add_topic("exam", topic)
-    path = build_docx(notes)
+    path = await asyncio.to_thread(build_docx, notes)
     try:
         with open(path, "rb") as fh:
             await msg.reply_document(
@@ -2753,8 +2934,13 @@ async def cmd_sum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await typing(context, chat_id)
     if len(text) > CHUNK_CHARS:
         await msg.reply_text("النص طويل — أقسّمه وألخّص كل جزء...")
-        text = await condense_text(chat_id, text)
-    clipped = text[:MAX_TEXT_CHARS]
+        try:
+            text = await condense_text(chat_id, text)
+        except GeminiError as e:
+            record_error("sum-chunk", str(e))
+            await msg.reply_text(str(e))
+            return
+    clipped = text
     try:
         answer = await gemini_generate(
             get_history(chat_id)
@@ -2778,7 +2964,7 @@ async def cmd_sum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(f"ما كدرت ألخص: {e}")
         return
     add_topic("sum", text[:100])
-    await msg.reply_text(answer)
+    await reply_long(msg, answer)
 
 
 async def cmd_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2825,7 +3011,7 @@ async def cmd_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     add_history(msg.chat_id, "user", "/file " + topic[:200])
     add_history(msg.chat_id, "model", notes[:2000])
     add_topic("file", topic)
-    path = build_docx(notes)
+    path = await asyncio.to_thread(build_docx, notes)
     try:
         with open(path, "rb") as fh:
             await msg.reply_document(
@@ -2940,24 +3126,77 @@ async def improve_photo(
         await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
 
 
+MAX_LINK_BYTES = 18 * 1024 * 1024
+
+
+async def public_ips(url: str) -> list[str]:
+    """Resolve once; return the addresses only if every one of them is public."""
+    try:
+        u = urllib.parse.urlparse(url)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return []
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            u.hostname, u.port or 443, type=socket.SOCK_STREAM
+        )
+        ips: list[str] = []
+        for info in infos:
+            raw = info[4][0]
+            ip = ipaddress.ip_address(raw.split("%")[0])
+            ip = getattr(ip, "ipv4_mapped", None) or ip
+            if not ip.is_global or ip.is_multicast:
+                return []
+            if raw not in ips:
+                ips.append(raw)
+        return ips
+    except (OSError, ValueError):
+        return []
+
+
+async def fetch_link(url: str):
+    """Download a link, connecting only to the address that was checked."""
+    for _hop in range(6):
+        ips = await public_ips(url)
+        if not ips:
+            raise GeminiError("هذا الرابط مو مسموح أو ما ينفتح.")
+        target = httpx.URL(url)
+        headers = {"User-Agent": "Mozilla/5.0 (AI ADM bot)", "Host": target.netloc.decode("ascii")}
+        # TLS still verifies the certificate against the real host name
+        extensions = {"sni_hostname": target.raw_host.decode("ascii")}
+        for n, ip in enumerate(ips):
+            try:
+                # trust_env=False: a proxy would resolve the name again
+                async with httpx.AsyncClient(timeout=120, follow_redirects=False, trust_env=False) as client:
+                    async with client.stream(
+                        "GET", target.copy_with(host=ip), headers=headers, extensions=extensions
+                    ) as r:
+                        if r.is_redirect and r.headers.get("location"):
+                            url = urllib.parse.urljoin(url, r.headers["location"])
+                            break
+                        data = bytearray()
+                        async for piece in r.aiter_bytes():
+                            data += piece
+                            if len(data) > MAX_LINK_BYTES:
+                                raise GeminiError("الملف بالرابط أكبر من 18 ميغا.")
+                        return r.status_code, r.headers, bytes(data)
+            except httpx.ConnectError:
+                if n == len(ips) - 1:
+                    raise
+    raise GeminiError("الرابط بيه تحويلات هواية.")
+
+
 async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
     msg = update.message
     chat_id = msg.chat_id
     await msg.reply_text("⏳ أنزّل الرابط وأقراه...")
     try:
-        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
-            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0 (AI ADM bot)"})
+        status, headers, data = await fetch_link(url)
     except Exception as e:
         await msg.reply_text(f"ما كدرت أنزّل الرابط: {e}")
         return
-    if r.status_code != 200:
-        await msg.reply_text(f"الرابط ردّ ({r.status_code}) — تأكد إنه صحيح ومفتوح.")
+    if status != 200:
+        await msg.reply_text(f"الرابط ردّ ({status}) — تأكد إنه صحيح ومفتوح.")
         return
-    data = r.content
-    if len(data) > 18 * 1024 * 1024:
-        await msg.reply_text("الملف بالرابط أكبر من 18 ميغا.")
-        return
-    ctype = (r.headers.get("content-type") or "").lower()
+    ctype = (headers.get("content-type") or "").lower()
     name = urllib.parse.unquote(url.split("?")[0].rstrip("/").split("/")[-1]) or "link"
     if "pdf" in ctype or data[:4] == b"%PDF":
         fname = name if name.lower().endswith(".pdf") else name + ".pdf"
@@ -2971,20 +3210,24 @@ async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) 
     else:
         fname = name
     try:
-        text = extract_text(fname, data)
+        text = await asyncio.to_thread(extract_text, fname, data)
     except Exception as e:
         await msg.reply_text(f"ما كدرت أقرا الرابط: {e}")
         return
     if not text.strip():
         await msg.reply_text("الرابط ما بيه نص أقراه.")
         return
+    if len(text) > MAX_DOC_CHARS:
+        await msg.reply_text(
+            f"⚠️ الملف طويل جداً: راح أقرا أول {MAX_DOC_CHARS * 100 // len(text)}% منه فقط. قسّمه حتى ما يضيع شي."
+        )
     clipped = text[:MAX_DOC_CHARS]
     DOC_CACHE[chat_id] = clipped
     COND_CACHE.pop(chat_id, None)
     if len(DOC_CACHE) > 50:
         DOC_CACHE.pop(next(iter(DOC_CACHE)))
     try:
-        RICH_CACHE[chat_id] = extract_doc_blocks(fname, data)
+        RICH_CACHE[chat_id] = await asyncio.to_thread(extract_doc_blocks, fname, data)
         if len(RICH_CACHE) > 20:
             RICH_CACHE.pop(next(iter(RICH_CACHE)))
     except Exception:
@@ -3051,10 +3294,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.args = topic.split()
         await cmd_exam(update, context)
         return
-    if "pdf" in low and any(
-        k in text
-        for k in ("ملخص", "ملف", "سوي", "سويلي", "اعمل", "اعملي", "اريد", "أريد", "طلع", "حول")
+    if (
+        "pdf" in low
         and not is_image_request(text)
+        and any(
+            k in text
+            for k in ("ملخص", "ملف", "سوي", "سويلي", "اعمل", "اعملي", "اريد", "أريد", "طلع", "حول")
+        )
     ):
         context.args = text.split()
         await cmd_pdf(update, context)
@@ -3102,7 +3348,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         record_error("chat", str(e))
         await msg.reply_text(f"صار خطأ: {e}")
         return
-    await msg.reply_text(answer)
+    await reply_long(msg, answer)
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3151,7 +3397,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         record_error("photo", str(e))
         await msg.reply_text(f"ما كدرت أقرا الصورة: {e}")
         return
-    await msg.reply_text(answer)
+    await reply_long(msg, answer)
 
 
 DOC_CACHE: dict[int, str] = {}
@@ -3495,10 +3741,11 @@ async def build_rich_pdf(blocks: list) -> str:
     cell_head = ParagraphStyle("ch", parent=cell, textColor=colors.HexColor("#FFFFFF"))
     capst = ParagraphStyle("cap", parent=styles["BodyText"], fontName=font, alignment=2,
                            fontSize=9, leading=14, textColor=colors.HexColor("#666666"))
+    W = A4[0] - 3.8 * cm - 12
     story = []
     for kind, val in blocks:
         if kind in ("h1", "h2", "h3", "p"):
-            story.append(Paragraph(shape(esc(str(val))) if ok else str(val), st[kind]))
+            story.append(Paragraph(rtl_markup(str(val), st[kind], W - 14), st[kind]))
             story.append(Spacer(1, 3 if kind == "p" else 6))
         elif kind == "img":
             blob, cap = (val if isinstance(val, tuple) else (val, ""))
@@ -3512,7 +3759,7 @@ async def build_rich_pdf(blocks: list) -> str:
                     w = h * iw / ih
                 story.append(RLImage(ImageReader(io.BytesIO(blob)), width=w, height=h))
                 if cap:
-                    story.append(Paragraph(shape(esc(str(cap))) if ok else str(cap), capst))
+                    story.append(Paragraph(rtl_markup(str(cap), capst, W - 14), capst))
                 story.append(Spacer(1, 8))
             except Exception:
                 pass
@@ -3522,11 +3769,11 @@ async def build_rich_pdf(blocks: list) -> str:
             data = []
             for ri, r in enumerate(rows):
                 data.append([
-                    Paragraph(shape(esc(r[c])) if c < len(r) and r[c] else "",
+                    Paragraph(rtl_markup(r[c], cell_head if ri == 0 else cell, W / ncol - 16) if c < len(r) and r[c] else "",
                               cell_head if ri == 0 else cell)
                     for c in range(ncol)
                 ])
-            tbl = Table(data, repeatRows=1)
+            tbl = Table(data, colWidths=[W / ncol] * ncol, repeatRows=1)
             tbl.setStyle(TableStyle([
                 ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#9AA7B4")),
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
@@ -3550,1554 +3797,10 @@ async def build_rich_pdf(blocks: list) -> str:
 
     doc = SimpleDocTemplate(path, pagesize=A4, rightMargin=1.9 * cm, leftMargin=1.9 * cm,
                             topMargin=1.7 * cm, bottomMargin=1.7 * cm)
-    doc.build(story or [Spacer(1, 10)], onFirstPage=_pagenum, onLaterPages=_pagenum)
-    return path
-
-
-# --------------------------------------------------------------------------
-# telegram helpers
-# --------------------------------------------------------------------------
-
-def allowed(update: Update) -> bool:
-    if not ALLOWED_USER_IDS:
-        return True
-    user = update.effective_user
-    return user is not None and user.id in ALLOWED_USER_IDS
-
-
-async def deny(update: Update) -> None:
-    if update.message:
-        await update.message.reply_text(
-            f"هذا البوت خاص. رقم حسابك: {update.effective_user.id if update.effective_user else '؟'}"
+    async with PDF_LOCK:
+        await asyncio.to_thread(
+            doc.build, story or [Spacer(1, 10)], onFirstPage=_pagenum, onLaterPages=_pagenum
         )
-
-
-IMAGE_PREFIX_RE = re.compile(
-    r"^\s*(?:img|image|picture|صوره|صورة)\s*[/:\-–—]?\s*", re.I
-)
-
-IMAGE_PHRASES = (
-    "ارسم", "رسمة", "رسم لي", "سوي صورة", "سويلي صورة", "سو صورة", "سولي صورة",
-    "اعمل صورة", "اعملي صورة", "اعمللي صورة", "اعمل لي صورة", "صمم صورة", "صمملي صورة",
-    "صمم لي صورة", "ولد صورة", "ولّد صورة", "وليد صورة", "توليد صورة", "صور لي", "صورلي",
-    "اعطني صورة", "عطني صورة", "اريد صورة", "أريد صورة", "ابي صورة", "أبي صورة",
-    "ابغا صورة", "ابغى صورة", "أنشأ صورة", "أنشئ صورة", "أنشا صورة", "انشئ صورة",
-    "انشا صورة", "انشاء صورة", "إنشاء صورة", "أنشأ لي صورة", "أنشئ لي صورة",
-    "انشئ لي صورة", "انشألي صورة", "انشئلي صورة", "أنشألي صورة", "اكتبلي صورة",
-    "اصنع صورة", "اصنعلي صورة", "اصنع لي صورة", "اعمل لي رسمة", "ارسملي", "ارسم لي",
-    "draw", "generate an image", "generate image", "create an image", "create image",
-    "make an image", "make image", "image of", "picture of", "paint",
-)
-
-IMAGE_VERBS = (
-    "أنشئ", "انشئ", "تنشئ", "أنشأ", "انشأ", "تنشأ", "ترسم", "ارسم", "رسم",
-    "تصمم", "صمم", "تصنع", "اصنع", "تسوي", "سوي", "تعمل", "اعمل", "تولد", "ولد",
-    "ولّد", "تولّد", "تعطني", "اعطني", "عطني", "اريد", "أريد", "ابي", "أبي",
-    "ابغى", "أبغى", "اصنعلي", "سويلي", "اعمللي", "هات", "جيب", "خلّي", "خلي",
-)
-
-IMAGE_NOUNS = ("صورة", "صوره", "رسمة", "رسمه", "صور", "رسم")
-
-NOT_IMAGE_WORDS = (
-    "ملخص", "لخص", "تلخيص", "اشرح", "فسر", "حلل", "امتحان", "اختبار", "mcq",
-    "أسئلة", "اسئلة", "شرح", "قارن", "اشرحلي", "حل", "ترجم", "ملاحظات",
-)
-
-
-# Words that carry no picture content when someone says "make a better one than this"
-PROMPT_FILLER = re.compile(
-    r"(?:^|\s)(?:تقدر|تقدرين|ممكن|لو\s*سمحت|يا\s*ريت|ياريت|بليز|please|can\s+you|"
-    r"لو|تكدر|هلا|مرحبا|شنو|رايك|رأيك|"
-    r"أفضل|افضل|أحسن|احسن|أحلى|احلى|أجمل|اجمل|أقوى|اقوى|أحسن|أحسن|"
-    r"من|هاي|هذي|هذه|هذا|ذلك|منها|منه|لي|إلى|الى|بس|فقط|؟|\?)+(?=\s|$)",
-    re.I,
-)
-
-
-def is_image_request(text: str) -> bool:
-    t = (text or "").lower().strip()
-    if not t:
-        return False
-    stripped = IMAGE_PREFIX_RE.sub("", t, count=1)
-    if stripped != t and stripped:
-        return True
-    if any(k in t for k in NOT_IMAGE_WORDS):
-        return False
-    if any(k in t for k in IMAGE_PHRASES):
-        return True
-    return any(n in t for n in IMAGE_NOUNS) and any(v in t for v in IMAGE_VERBS)
-
-
-def clean_image_prompt(text: str) -> str:
-    """Leave only the descriptive part of an image request."""
-    p = IMAGE_PREFIX_RE.sub("", text or "", count=1).strip()
-    low = p.lower()
-    for ph in sorted(IMAGE_PHRASES, key=len, reverse=True):
-        idx = low.find(ph)
-        if idx != -1:
-            p = (p[:idx] + " " + p[idx + len(ph):]).strip()
-            low = p.lower()
-    p = re.sub(
-        r"(?:تقدر|تكدر|ممكن|يا\s*ريت|ياريت|لو\s*سمحت|بليز)?\s*"
-        r"(?:تنشئ|تنشأ|أنشئ|انشئ|أنشأ|انشأ|ترسم|ارسم|تصمم|صمم|تصنع|اصنع|تسوي|سوي|"
-        r"تعمل|اعمل|تولد|ولّد|تعطني|اعطني|عطني|تريد|اريد|أريد|ابي|أبي|ابغى)"
-        r"\s*(?:لي|ليا|الي|إلي)?\s*"
-        r"(?:صورة|صوره|صور|رسمة|رسمه|رسم)(?:\s|$|؟|\?)",
-        " ",
-        p,
-    )
-    p = PROMPT_FILLER.sub(" ", p)
-    p = re.sub(r"\s+", " ", p).strip(" .،,؟?!")
-    return p
-
-
-async def describe_image_for_prompt(
-    context: ContextTypes.DEFAULT_TYPE, file_id: str, chat_id: int, extra: str = ""
-) -> str:
-    tg_file = await context.bot.get_file(file_id)
-    data = bytes(await tg_file.download_as_bytearray())
-    b64 = base64.b64encode(data).decode("ascii")
-    instruction = (
-        "Describe this image in English in one detailed paragraph for an AI image generator: "
-        "main subject, look, clothing, colors, pose, background, lighting and art style. "
-        "Return only the description, with no extra words."
-    )
-    if extra:
-        instruction += f" The user also wants: {extra}"
-    parts = [
-        {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
-        {"text": instruction},
-    ]
-    desc = await gemini_generate(
-        [{"role": "user", "parts": parts}], max_tokens=500, chat_id=None
-    )
-    return (desc or "").strip()
-
-
-async def typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
-    try:
-        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-    except Exception:
-        pass
-
-
-# --------------------------------------------------------------------------
-# handlers
-# --------------------------------------------------------------------------
-
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    await update.message.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
-
-
-async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    await update.message.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
-
-
-async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    chat_id = update.effective_chat.id
-    cur = get_model_pref(chat_id)
-    await update.message.reply_text(
-        f"🤖 النموذج الحالي: {MODEL_NAMES.get(cur, MODEL_NAMES['auto'])}\nاختر النموذج:",
-        reply_markup=model_kb(cur),
-    )
-
-
-async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(str(update.effective_user.id))
-
-
-async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        await update.message.reply_text("هذا الأمر للمالك فقط.")
-        return
-    await update.message.reply_text(stats_text())
-
-
-async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        await update.message.reply_text("هذا الأمر للمالك فقط.")
-        return
-    await update.message.reply_text(users_text()[:3900])
-
-
-async def cmd_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        await update.message.reply_text("هذا الأمر للمالك فقط.")
-        return
-    await update.message.reply_text(chat_log_text(" ".join(context.args)))
-
-
-async def cmd_progress(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    uid = update.effective_user.id
-    await update.message.reply_text(progress_text(uid))
-
-
-async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        await update.message.reply_text("هذا الأمر للمالك فقط.")
-        return
-    await update.message.reply_text(errors_text())
-
-
-async def cmd_topics(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        await update.message.reply_text("هذا الأمر للمالك فقط.")
-        return
-    await update.message.reply_text(topics_text())
-
-
-async def cmd_ban(update: Update, context: ContextTypes.DEFAULT_TYPE, unban: bool = False) -> None:
-    if not is_admin(update):
-        await update.message.reply_text("هذا الأمر للمالك فقط.")
-        return
-    msg = update.message
-    target = None
-    if msg.reply_to_message and msg.reply_to_message.from_user:
-        target = msg.reply_to_message.from_user.id
-    elif context.args and context.args[0].lstrip("-").isdigit():
-        target = int(context.args[0])
-    if not target:
-        await msg.reply_text(
-            "رُد على رسالة الشخص بـ /ban أو اكتب /ban رقم حسابه — وكذلك /unban"
-        )
-        return
-    set_ban(target, not unban)
-    if unban:
-        await msg.reply_text(f"انفك الحظر عن {target} ✅")
-    else:
-        await msg.reply_text(f"انحظر {target} ✅")
-
-
-async def cmd_unban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await cmd_ban(update, context, unban=True)
-
-
-async def cmd_poll(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    msg = update.message
-    raw = " ".join(context.args).strip()
-    parts = [p.strip() for p in re.split(r"[|؛]|\n", raw) if p.strip()]
-    if len(parts) < 3:
-        await msg.reply_text(
-            "اكتب: /poll السؤال | الخيار الأول | الخيار الثاني\n"
-            "مثال: /poll أي مادة نراجع أول؟ | رياضيات | فيزياء | كيمياء"
-        )
-        return
-    question = parts[0][:300]
-    options = [p[:100] for p in parts[1:11]]
-    try:
-        await context.bot.send_poll(
-            chat_id=msg.chat_id, question=question, options=options, is_anonymous=False
-        )
-    except Exception as e:
-        record_error("poll", str(e))
-        await msg.reply_text(f"ما كدرت أسوي الاستفتاء: {e}")
-
-
-async def cmd_explain(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    if over_daily_limit(update):
-        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
-        return
-    msg = update.message
-    topic = " ".join(context.args).strip()
-    if not topic and msg.reply_to_message and msg.reply_to_message.text:
-        topic = msg.reply_to_message.text
-    if not topic:
-        await msg.reply_text("اكتب: /explain موضوع — مثال: /explain قانون أوم")
-        return
-    await typing(context, msg.chat_id)
-    try:
-        answer = await gemini_generate(
-            [
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "text": "اشرح الموضوع التالي شرحاً مبسطاً من الصفر لطالب مبتدئ: ابدأ "
-                            "بفكرة عامة بسيطة، ثم الخطوات والمفاهيم الأساسية بنقاط قصيرة، ثم "
-                            "مثال عملي، ثم خطأ شائع يجب تجنبه، وأخيراً خلاصة بثلاث نقاط. "
-                            "اكتب بلغة المستخدم، بعناوين قصيرة تبدأ بـ #، بدون أي ** أو *:\n\n"
-                            + topic[:MAX_TEXT_CHARS]
-                        }
-                    ],
-                }
-            ],
-            max_tokens=2048,
-            chat_id=msg.chat_id,
-        )
-    except Exception as e:
-        record_error("explain", str(e))
-        await msg.reply_text(f"ما كدرت أشرح: {e}")
-        return
-    add_history(msg.chat_id, "user", "/explain " + topic[:200])
-    add_history(msg.chat_id, "model", answer[:2000])
-    add_topic("explain", topic)
-    await msg.reply_text(answer[:3900])
-
-
-SAY_REQUEST_RE = re.compile(
-    r"^\s*(?:سمعني|سمعنيلي|سمّعني|سمعنا|اقرأ\s*لي|اقرألي|اقرالي|اقرأ|أقرأ|قلي|قليلي|كلي|قول\s*لي|قولي|شغللي|شغل\s*لي|"
-    r"تكدر\s*تقلي|read\s+me|say\s+out|recite)\s*",
-    re.I,
-)
-
-
-async def cmd_say(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    msg = update.message
-    text = " ".join(context.args).strip()
-    if not text and msg.reply_to_message and msg.reply_to_message.text:
-        text = msg.reply_to_message.text.strip()
-    if not text:
-        await msg.reply_text(
-            "اكتب: /say النص اللي تريد أسمعه بصوت — أو /say سمعني سورة الفاتحة — أو رُد على رسالة بـ /say"
-        )
-        return
-    await typing(context, msg.chat_id)
-    speak = text
-    m = SAY_REQUEST_RE.match(text)
-    if m and text[m.end():].strip():
-        req = text[m.end():].strip()
-        try:
-            speak = await gemini_generate(
-                [
-                    {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "text": "اكتب النص المطلوب التالي جاهزاً للقراءة بصوت عالٍ، بالضبط "
-                                "وبدون أي شرح أو مقدمة أو تعليق أو أرقام آيات إن كان قرآناً، "
-                                "واكتبه بالعربية كما هو: "
-                                + req
-                            }
-                        ],
-                    }
-                ],
-                max_tokens=1200,
-                chat_id=msg.chat_id,
-            )
-        except Exception as e:
-            record_error("say-text", str(e))
-            speak = req
-        speak = (speak or "").strip() or req
-    lang = "ar" if re.search(r"[\u0600-\u06FF]", speak) else "en"
-    try:
-        audio = await tts_mp3(speak, lang)
-        try:
-            await msg.reply_voice(voice=audio, caption=speak[:200])
-        except Exception:
-            await msg.reply_audio(audio=audio, title="AI ADM", caption=speak[:200])
-    except Exception as e:
-        record_error("say", str(e))
-        await msg.reply_text(f"ما كدرت أسوي رسالة صوتية: {e}")
-
-
-async def cmd_translate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    msg = update.message
-    args = list(context.args or [])
-    target = ""
-    if args and args[0].lower() in {"ar", "en", "fr", "tr", "de", "es", "ru"}:
-        target = args.pop(0).lower()
-    text = " ".join(args).strip()
-    if not text and msg.reply_to_message and msg.reply_to_message.text:
-        text = msg.reply_to_message.text.strip()
-    if not text:
-        await msg.reply_text("اكتب: /translate النص — أو /translate en النص — أو رُد على رسالة")
-        return
-    if not target:
-        target = "en" if re.search(r"[\u0600-\u06FF]", text) else "ar"
-    names = {
-        "ar": "العربية", "en": "الإنجليزية", "fr": "الفرنسية", "tr": "التركية",
-        "de": "الألمانية", "es": "الإسبانية", "ru": "الروسية",
-    }
-    await typing(context, msg.chat_id)
-    try:
-        out = await gemini_generate(
-            [
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "text": f"ترجم النص التالي إلى {names.get(target, target)} بدقة، "
-                            "وأخرج الترجمة فقط بدون شرح ولا تكرار للنص الأصلي:\n\n"
-                            + text[:MAX_TEXT_CHARS]
-                        }
-                    ],
-                }
-            ],
-            max_tokens=2048,
-            chat_id=msg.chat_id,
-        )
-    except Exception as e:
-        record_error("translate", str(e))
-        await msg.reply_text(f"ما كدرت أترجم: {e}")
-        return
-    await msg.reply_text(out[:3900])
-
-
-async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    if over_daily_limit(update):
-        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
-        return
-    msg = update.message
-    topic = " ".join(context.args).strip()
-    if not topic and msg.reply_to_message and msg.reply_to_message.text:
-        topic = msg.reply_to_message.text
-    if not topic:
-        await msg.reply_text("اكتب الموضوع بعد الأمر، مثل: /quiz الخلية وأنواعها")
-        return
-    await typing(context, msg.chat_id)
-    try:
-        raw = await gemini_generate(
-            [{"role": "user", "parts": [{"text": QUIZ_PROMPT + topic[:MAX_TEXT_CHARS]}]}],
-            max_tokens=2048,
-            chat_id=msg.chat_id,
-        )
-    except Exception as e:
-        record_error("quiz", str(e))
-        await msg.reply_text(f"ما كدرت أعمل الأسئلة: {e}")
-        return
-    qs = parse_quiz(raw)
-    add_history(msg.chat_id, "user", "/quiz " + topic[:200])
-    add_history(msg.chat_id, "model", raw[:2000])
-    add_topic("quiz", topic)
-    if len(qs) < 2:
-        await msg.reply_text(raw[:3900])
-        return
-    QUIZ_STATE[msg.chat_id] = {"qs": qs, "i": 0, "score": 0, "topic": topic[:80]}
-    await msg.reply_text(f"🎯 اختبار {len(qs)} أسئلة — اختر الجواب من الأزرار")
-    await send_quiz_question(context, msg.chat_id, QUIZ_STATE[msg.chat_id])
-
-
-async def cmd_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    msg = update.message
-    text = " ".join(context.args).strip()
-    if not text and msg.reply_to_message and (msg.reply_to_message.text or "").strip():
-        text = msg.reply_to_message.text.strip()
-    if not text:
-        await msg.reply_text("اكتب: /save الملخص اللي تريد تحفظه — أو رُد على رسالة بـ /save")
-        return
-    nid = save_note(update.effective_user.id, text)
-    await msg.reply_text(f"حفظتها ✅ رقم الملخص #{nid} — شوفها بأمر /notes")
-
-
-async def cmd_notes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    rows = list_notes(update.effective_user.id)
-    if not rows:
-        await update.message.reply_text("ما عندك ملخصات محفوظة بعد. استخدم /save حتى تضيف واحد.")
-        return
-    lines = ["📝 ملخصاتك المحفوظة:"]
-    for nid, text, ts in rows:
-        snippet = text.replace("\n", " ")[:60]
-        lines.append(f"#{nid} — {snippet}")
-    lines.append("لعرض واحد: /shownote رقمه — للحذف: /delnote رقمه")
-    await update.message.reply_text("\n".join(lines)[:3900])
-
-
-async def cmd_shownote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    arg = " ".join(context.args).strip().lstrip("#")
-    if not arg.isdigit():
-        await update.message.reply_text("اكتب: /shownote رقم الملخص")
-        return
-    row = get_note(update.effective_user.id, int(arg))
-    if not row:
-        await update.message.reply_text("ما لكيت هذا الملخص.")
-        return
-    await update.message.reply_text(row[1][:3900])
-
-
-async def cmd_delnote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    arg = " ".join(context.args).strip().lstrip("#")
-    if not arg.isdigit():
-        await update.message.reply_text("اكتب: /delnote رقم الملخص")
-        return
-    ok = delete_note(update.effective_user.id, int(arg))
-    await update.message.reply_text("انحذف ✅" if ok else "ما لكيت هذا الملخص.")
-
-
-async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    args = context.args or []
-    if len(args) < 2:
-        await update.message.reply_text("اكتب: /remind 30m نص — أو /remind 18:30 نص")
-        return
-    due = parse_when(args[0])
-    if due is None:
-        await update.message.reply_text("ما فهمت الوقت. جرب مثل: 30m أو 2h أو 18:30")
-        return
-    text = " ".join(args[1:]).strip()
-    add_reminder(update.effective_chat.id, text, due)
-    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(due))
-    await update.message.reply_text(f"تم ✅ راح أذكّرك: {when}")
-
-
-async def cmd_reminders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    rows = list_reminders(update.effective_chat.id)
-    if not rows:
-        await update.message.reply_text("ما عندك تذكيرات.")
-        return
-    lines = ["⏰ تذكيراتك:"]
-    for rid, text, due in rows:
-        lines.append(f"#{rid} — {time.strftime('%m-%d %H:%M', time.localtime(due))} — {text[:60]}")
-    await update.message.reply_text("\n".join(lines)[:3900])
-
-
-async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    if over_daily_limit(update):
-        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
-        return
-    msg = update.message
-    voice = msg.voice or msg.audio
-    if voice is None:
-        return
-    if voice.file_size and voice.file_size > MAX_FILE_MB * 1024 * 1024:
-        await msg.reply_text("التسجيل أكبر من 20 ميغا وهذا حد تلغرام نفسه للبوتات. قصّ المقطع أو اضغطه أو دزه رابط وأنا أسمعه.")
-        return
-    await typing(context, msg.chat_id)
-    try:
-        tg_file = await context.bot.get_file(voice.file_id)
-        data = bytes(await tg_file.download_as_bytearray())
-        b64 = base64.b64encode(data).decode("ascii")
-        mime = getattr(voice, "mime_type", None) or "audio/ogg"
-        parts = [
-            {"inlineData": {"mimeType": mime, "data": b64}},
-            {"text": "فرّغ الرسالة الصوتية التالية ثم نفّذ ما فيها أو جاوب سؤالها بلغة المستخدم."},
-        ]
-        answer = await chat_reply(msg.chat_id, parts, "[رسالة صوتية]")
-    except Exception as e:
-        record_error("voice", str(e))
-        await msg.reply_text(f"ما كدرت أفهم التسجيل: {e}")
-        return
-    await msg.reply_text(answer)
-
-
-async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    if over_daily_limit(update):
-        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
-        return
-    details = " ".join(context.args).strip()
-    if not details:
-        await update.message.reply_text(
-            "اكتب: /plan المواد وتواريخ الامتحانات — مثال: /plan رياضيات الخميس، كيمياء 20/1"
-        )
-        return
-    await typing(context, update.effective_chat.id)
-    try:
-        answer = await gemini_generate(
-            get_history(update.effective_chat.id)
-            + [{"role": "user", "parts": [{"text":
-                "اعمل خطة مراجعة عملية ومنظمة للطالب حسب المواد والتواريخ التالية. "
-                "قسّمها على الأيام، وحدد لكل يوم ماذا يدرس وكم ساعة، وأضف نصائح قصيرة للمراجعة. "
-                "اكتبها بلغة المستخدم، بشكل واضح ومرتب:\n\n" + details[:MAX_TEXT_CHARS]}]}],
-            max_tokens=2048,
-            chat_id=update.effective_chat.id,
-        )
-    except Exception as e:
-        record_error("plan", str(e))
-        await update.message.reply_text(f"ما كدرت أعمل الخطة: {e}")
-        return
-    add_history(update.effective_chat.id, "user", "/plan " + details[:200])
-    add_history(update.effective_chat.id, "model", answer[:2000])
-    add_topic("plan", details)
-    await update.message.reply_text(answer[:3900])
-
-
-async def cmd_flashcards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    if over_daily_limit(update):
-        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
-        return
-    topic = " ".join(context.args).strip()
-    if not topic:
-        await update.message.reply_text("اكتب: /flashcards الموضوع — مثال: /flashcards الخلية")
-        return
-    await typing(context, update.effective_chat.id)
-    try:
-        answer = await gemini_generate(
-            get_history(update.effective_chat.id)
-            + [{"role": "user", "parts": [{"text":
-                "اعمل 10 بطاقات مراجعة (سؤال وجواب) قصيرة وواضحة عن الموضوع التالي، "
-                "بلغة المستخدم، بهذا الشكل:\n🃏 س: ...\n✅ ج: ...\n\nالموضوع:\n\n" + topic[:MAX_TEXT_CHARS]}]}],
-            max_tokens=2048,
-            chat_id=update.effective_chat.id,
-        )
-    except Exception as e:
-        record_error("flashcards", str(e))
-        await update.message.reply_text(f"ما كدرت أعمل البطاقات: {e}")
-        return
-    add_history(update.effective_chat.id, "user", "/flashcards " + topic[:200])
-    add_history(update.effective_chat.id, "model", answer[:2000])
-    add_topic("flashcards", topic)
-    await update.message.reply_text(answer[:3900])
-
-
-async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    if over_daily_limit(update):
-        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
-        return
-    msg = update.message
-    topic = " ".join(context.args).strip()
-    if not topic:
-        await msg.reply_text("اكتب: /exam الموضوع — مثال: /exam الفيزياء")
-        return
-    await typing(context, msg.chat_id)
-    try:
-        notes = await gemini_generate(
-            get_history(msg.chat_id)
-            + [{"role": "user", "parts": [{"text":
-                "اعمل امتحان اختيار من متعدد (MCQ) جاهز للطباعة عن الموضوع التالي، بلغة المستخدم، "
-                "واتبع هذا الشكل بالضبط:\n"
-                "# امتحان: (اسم الموضوع)\n"
-                "## أسئلة اختيار من متعدد\n"
-                "1. نص السؤال الأول\n"
-                "أ) الخيار الأول\n"
-                "ب) الخيار الثاني\n"
-                "ج) الخيار الثالث\n"
-                "د) الخيار الرابع\n"
-                "2. نص السؤال الثاني\n"
-                "أ) ...\n"
-                "وهكذا حتى 25 سؤالاً على الأقل (أو 15 إذا كان الموضوع قصيراً).\n"
-                "## أسئلة مقالية قصيرة\n"
-                "1. سؤال قصير\n"
-                "2. سؤال قصير\n"
-                "وبعد كل الأسئلة:\n"
-                "# نموذج الأجوبة\n"
-                "1. ب\n"
-                "2. أ\n"
-                "وهكذا لكل الأسئلة، مع سطر قصير للسؤال المقالي.\n"
-                "قواعد مهمة: كل خيار في سطر مستقل، لا تكتب أي رموز ماركداون مثل ** أو *، "
-                "لا تكتب أي حديث عن الملفات أو تعليمات نسخ ولصق، ولا تكرر السؤال في الأجوبة، "
-                "ولا تسأل عن مؤلف أي ملف أو اسم الدكتور. "
-                "الموضوع:\n\n" + topic[:MAX_TEXT_CHARS]}]}],
-            max_tokens=8000,
-            chat_id=msg.chat_id,
-        )
-    except Exception as e:
-        record_error("exam", str(e))
-        await msg.reply_text(f"ما كدرت أعمل الامتحان: {e}")
-        return
-    notes = clean_answer_key(notes)
-    add_history(msg.chat_id, "user", "/exam " + topic[:200])
-    add_history(msg.chat_id, "model", notes[:2000])
-    add_topic("exam", topic)
-    path = build_docx(notes)
-    try:
-        with open(path, "rb") as fh:
-            await msg.reply_document(
-                document=fh, filename="AI_ADM_Exam.docx", caption="امتحانك التجريبي جاهز 📝"
-            )
-    finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-
-
-async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        await update.message.reply_text("هذا الأمر للمالك فقط.")
-        return
-    msg = update.message
-    text = " ".join(context.args).strip()
-    if not text and msg.reply_to_message and msg.reply_to_message.text:
-        text = msg.reply_to_message.text
-    if not text:
-        await msg.reply_text("اكتب: /broadcast النص — أو رُد على رسالة بـ /broadcast")
-        return
-    conn = _db()
-    try:
-        rows = conn.execute("SELECT user_id FROM users").fetchall()
-    finally:
-        conn.close()
-    sent = 0
-    failed = 0
-    for (uid,) in rows:
-        try:
-            await context.bot.send_message(chat_id=uid, text=text[:3900])
-            sent += 1
-        except Exception:
-            failed += 1
-        await asyncio.sleep(0.05)
-    report = f"انرسلت لـ {sent} مستخدم"
-    if failed:
-        report += f" وفشلت لـ {failed}"
-    await msg.reply_text(report)
-
-
-async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    clear_history(update.effective_chat.id)
-    await update.message.reply_text("تمام، بدينا محادثة جديدة ✅")
-
-
-async def cmd_sum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    if over_daily_limit(update):
-        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
-        return
-    msg = update.message
-    chat_id = msg.chat_id
-    text = " ".join(context.args).strip()
-    if not text and msg.reply_to_message and msg.reply_to_message.text:
-        text = msg.reply_to_message.text
-    if not text:
-        await msg.reply_text("أرسل /sum مع النص، أو رُد به على رسالة، أو أرسل ملف.")
-        return
-    await typing(context, chat_id)
-    if len(text) > CHUNK_CHARS:
-        await msg.reply_text("النص طويل — أقسّمه وألخّص كل جزء...")
-        text = await condense_text(chat_id, text)
-    clipped = text[:MAX_TEXT_CHARS]
-    try:
-        answer = await gemini_generate(
-            get_history(chat_id)
-            + [
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "text": "لخّص ما يلي بلغة المستخدم، بنقاط قصيرة وواضحة، "
-                            "مع الأفكار الرئيسية (إذا كان المطلوب موضوعاً فاكتب تلخيصاً عنه):\n\n"
-                            + clipped
-                        }
-                    ],
-                }
-            ],
-            max_tokens=2048,
-            chat_id=chat_id,
-        )
-    except Exception as e:
-        record_error("sum", str(e))
-        await msg.reply_text(f"ما كدرت ألخص: {e}")
-        return
-    add_topic("sum", text[:100])
-    await msg.reply_text(answer)
-
-
-async def cmd_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    if over_daily_limit(update):
-        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
-        return
-    msg = update.message
-    topic = " ".join(context.args).strip()
-    if not topic and msg.reply_to_message and msg.reply_to_message.text:
-        topic = msg.reply_to_message.text
-    if not topic:
-        await msg.reply_text(
-            "اكتب الموضوع بعد الأمر، مثل: /file ملخص عن الخلية وأنواعها\n"
-            "أو رُد به على نص/رسالة ويصنعلك ملف Word منها."
-        )
-        return
-    await typing(context, msg.chat_id)
-    try:
-        notes = await gemini_generate(
-            get_history(msg.chat_id)
-            + [
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "text": "اكتب ملاحظات دراسة منظّمة وجاهزة للحفظ عن الموضوع التالي، "
-                            "بلغة المستخدم (عربي إن كان عربياً). استخدم عناوين قصيرة تبدأ بـ # "
-                            "ونقاط تبدأ بـ - بدون أي تنسيق ماركداون (بدون **)، وبدون أي حديث "
-                            "عن الملفات أو تعليمات نسخ ولصق. الموضوع:\n\n" + topic[:MAX_TEXT_CHARS]
-                        }
-                    ],
-                }
-            ],
-            max_tokens=4096,
-            chat_id=msg.chat_id,
-        )
-    except Exception as e:
-        record_error("file", str(e))
-        await msg.reply_text(f"ما كدرت أجيب المحتوى: {e}")
-        return
-    add_history(msg.chat_id, "user", "/file " + topic[:200])
-    add_history(msg.chat_id, "model", notes[:2000])
-    add_topic("file", topic)
-    path = build_docx(notes)
-    try:
-        with open(path, "rb") as fh:
-            await msg.reply_document(
-                document=fh, filename="AI_ADM_Notes.docx", caption="ملاحظاتك جاهزة 📄"
-            )
-    finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-
-
-async def cmd_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    if over_daily_limit(update):
-        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
-        return
-    msg = update.message
-    topic = " ".join(context.args).strip()
-    if not topic and msg.reply_to_message and msg.reply_to_message.text:
-        topic = msg.reply_to_message.text
-    if not topic:
-        await msg.reply_text("اكتب: /pdf الموضوع — مثال: /pdf ملخص الخلية")
-        return
-    await typing(context, msg.chat_id)
-    try:
-        notes = await gemini_generate(
-            get_history(msg.chat_id)
-            + [
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "text": "اكتب ملاحظات دراسة منظّمة وجاهزة للحفظ عن الموضوع التالي، "
-                            "بلغة المستخدم. استخدم عناوين قصيرة تبدأ بـ # ونقاط تبدأ بـ - بدون "
-                            "أي تنسيق ماركداون (بدون **)، وبدون أي حديث عن PDF أو الملفات أو "
-                            "تعليمات نسخ ولصق. الموضوع:\n\n"
-                            + topic[:MAX_TEXT_CHARS]
-                        }
-                    ],
-                }
-            ],
-            max_tokens=4096,
-            chat_id=msg.chat_id,
-        )
-    except Exception as e:
-        record_error("pdf", str(e))
-        await msg.reply_text(f"ما كدرت أجيب المحتوى: {e}")
-        return
-    add_history(msg.chat_id, "user", "/pdf " + topic[:200])
-    add_history(msg.chat_id, "model", notes[:2000])
-    add_topic("pdf", topic)
-    path = await build_pdf_pro(notes, title=topic[:80])
-    try:
-        with open(path, "rb") as fh:
-            await msg.reply_document(
-                document=fh, filename="AI_ADM_Notes.pdf", caption="ملاحظاتك PDF جاهزة 📄"
-            )
-    finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-
-
-async def cmd_img(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    if over_daily_limit(update):
-        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
-        return
-    msg = update.message
-    prompt = " ".join(context.args).strip()
-    if msg.reply_to_message and msg.reply_to_message.photo:
-        await improve_photo(update, context, msg.reply_to_message.photo[-1].file_id, prompt)
-        return
-    if not prompt:
-        await msg.reply_text("اكتب وصف الصورة بعد الأمر، مثل: /img خلية نبات")
-        return
-    await typing(context, msg.chat_id)
-    try:
-        data = await make_image(prompt)
-        await msg.reply_photo(photo=data, caption=f"🎨 {prompt}")
-    except Exception as e:
-        record_error("img", str(e))
-        await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
-
-
-async def improve_photo(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, file_id: str, extra: str = ""
-) -> None:
-    msg = update.message
-    await typing(context, msg.chat_id)
-    try:
-        desc = await describe_image_for_prompt(context, file_id, msg.chat_id, extra)
-    except Exception as e:
-        record_error("img-describe", str(e))
-        await msg.reply_text(f"ما كدرت أقرا الصورة: {e}")
-        return
-    if not desc:
-        await msg.reply_text("ما كدرت أفهم الصورة — جرب ترسلها مرة ثانية.")
-        return
-    prompt = desc + ", highly detailed, high quality, clean composition, sharp focus"
-    try:
-        data = await make_image(prompt)
-        await msg.reply_photo(photo=data, caption="🎨 نسخة محسّنة ✨")
-    except Exception as e:
-        record_error("img-improve", str(e))
-        await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
-
-
-async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
-    msg = update.message
-    chat_id = msg.chat_id
-    await msg.reply_text("⏳ أنزّل الرابط وأقراه...")
-    try:
-        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
-            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0 (AI ADM bot)"})
-    except Exception as e:
-        await msg.reply_text(f"ما كدرت أنزّل الرابط: {e}")
-        return
-    if r.status_code != 200:
-        await msg.reply_text(f"الرابط ردّ ({r.status_code}) — تأكد إنه صحيح ومفتوح.")
-        return
-    data = r.content
-    if len(data) > 18 * 1024 * 1024:
-        await msg.reply_text("الملف بالرابط أكبر من 18 ميغا.")
-        return
-    ctype = (r.headers.get("content-type") or "").lower()
-    name = urllib.parse.unquote(url.split("?")[0].rstrip("/").split("/")[-1]) or "link"
-    if "pdf" in ctype or data[:4] == b"%PDF":
-        fname = name if name.lower().endswith(".pdf") else name + ".pdf"
-    elif "html" in ctype or data.lstrip()[:1].startswith(b"<"):
-        fname = name + ".html"
-        html = data.decode("utf-8", errors="ignore")
-        html = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", html)
-        txt = re.sub(r"(?is)<[^>]+>", " ", html)
-        txt = re.sub(r"\s+", " ", txt)
-        data = txt.encode("utf-8")
-    else:
-        fname = name
-    try:
-        text = extract_text(fname, data)
-    except Exception as e:
-        await msg.reply_text(f"ما كدرت أقرا الرابط: {e}")
-        return
-    if not text.strip():
-        await msg.reply_text("الرابط ما بيه نص أقراه.")
-        return
-    clipped = text[:MAX_DOC_CHARS]
-    DOC_CACHE[chat_id] = clipped
-    COND_CACHE.pop(chat_id, None)
-    if len(DOC_CACHE) > 50:
-        DOC_CACHE.pop(next(iter(DOC_CACHE)))
-    try:
-        RICH_CACHE[chat_id] = extract_doc_blocks(fname, data)
-        if len(RICH_CACHE) > 20:
-            RICH_CACHE.pop(next(iter(RICH_CACHE)))
-    except Exception:
-        log.warning("rich cache failed (link)", exc_info=True)
-    try:
-        save_doc_state(chat_id, clipped, RICH_CACHE.get(chat_id, []), DOC_LANG.get(chat_id, "ar"))
-    except Exception:
-        log.warning("save doc state failed (link)", exc_info=True)
-    await msg.reply_text(
-        f"وصلني الرابط ✅ ({fname[:40]}) — اللغة الحالية: "
-        f"{LANG_NAMES.get(DOC_LANG.get(chat_id, 'ar'), 'العربية')}\n"
-        "شنو تريد أسوي بيه؟ اختار من الأزرار:",
-        reply_markup=doc_menu_kb(),
-    )
-
-
-async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    if over_daily_limit(update):
-        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
-        return
-    msg = update.message
-    text = (msg.text or "").strip()
-    if not text:
-        return
-    if re.match(r"^https?://\S+$", text):
-        await on_link(update, context, text)
-        return
-    pending = PENDING.pop(msg.chat_id, None)
-    if pending:
-        context.args = text.split()
-        handler = {
-            "plan": cmd_plan,
-            "flashcards": cmd_flashcards,
-            "exam": cmd_exam,
-            "file": cmd_file,
-            "pdf": cmd_pdf,
-            "img": cmd_img,
-            "quiz": cmd_quiz,
-        }.get(pending)
-        if handler:
-            await handler(update, context)
-            return
-    if text in MENU_HINTS:
-        await msg.reply_text(MENU_HINTS[text])
-        return
-    if text == "❓ المساعدة":
-        await msg.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
-        return
-    low = text.lower()
-    if (
-        ("امتحان" in text or "اختبار" in text)
-        and any(k in low for k in ("اختيار من متعدد", "اختيار من المتعدد", "mcq"))
-        and not is_image_request(text)
-    ):
-        topic = re.sub(
-            r"(سويلي|سولي|سوي|اعملي|اعمل|اريد|أريد|عطني|اعطني|امتحان|اختبار|"
-            r"اختيار من المتعدد|اختيار من متعدد|mcq|عن|في|لي|بموضوع)",
-            " ", text,
-        )
-        topic = re.sub(r"\s+", " ", topic).strip() or text
-        context.args = topic.split()
-        await cmd_exam(update, context)
-        return
-    if "pdf" in low and any(
-        k in text
-        for k in ("ملخص", "ملف", "سوي", "سويلي", "اعمل", "اعملي", "اريد", "أريد", "طلع", "حول")
-        and not is_image_request(text)
-    ):
-        context.args = text.split()
-        await cmd_pdf(update, context)
-        return
-    if is_image_request(text):
-        ref = msg.reply_to_message
-        if ref is not None and getattr(ref, "photo", None):
-            await improve_photo(update, context, ref.photo[-1].file_id)
-            return
-        if ref is not None and getattr(ref, "document", None) and (
-            ref.document.mime_type or ""
-        ).startswith("image/"):
-            await improve_photo(update, context, ref.document.file_id)
-            return
-        prompt = clean_image_prompt(text)
-        if len(prompt.split()) < 2:
-            await msg.reply_text(
-                "اكتبلي شنو تريد بالصورة بالضبط 🎨\n"
-                "أو رُد على صورة بـ «حسّنها» وأنا أسوي نسخة أحسن منها"
-            )
-            return
-        await typing(context, msg.chat_id)
-        try:
-            data = await make_image(prompt)
-            await msg.reply_photo(photo=data, caption=f"🎨 {prompt[:200]}")
-            add_history(msg.chat_id, "user", text[:2000])
-            add_history(msg.chat_id, "model", "[صورة مولّدة]")
-        except Exception as e:
-            record_error("img-chat", str(e))
-            await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
-        return
-    if (
-        len(text) < 300
-        and any(k in text for k in ("ملخص", "لخص", "تلخيص"))
-    ):
-        context.args = text.split()
-        await cmd_sum(update, context)
-        return
-    await typing(context, msg.chat_id)
-    try:
-        answer = await chat_reply(
-            msg.chat_id, [{"text": text}], text[:2000]
-        )
-    except Exception as e:
-        record_error("chat", str(e))
-        await msg.reply_text(f"صار خطأ: {e}")
-        return
-    await msg.reply_text(answer)
-
-
-async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return await deny(update)
-    touch_user(update)
-    if over_daily_limit(update):
-        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
-        return
-    msg = update.message
-    caption = (msg.caption or "").strip()
-    if caption and is_image_request(caption):
-        extra = clean_image_prompt(caption)
-        await improve_photo(update, context, msg.photo[-1].file_id, extra if len(extra.split()) >= 2 else "")
-        return
-    pending = PENDING.pop(msg.chat_id, None)
-    instr = caption
-    if pending:
-        want = {
-            "plan": "اعمل خطة مراجعة من المواد والتواريخ الموجودة بهذه الصورة.",
-            "flashcards": "اعمل بطاقات مراجعة من محتوى هذه الصورة.",
-            "exam": "اعمل امتحان تجريبي من محتوى هذه الصورة.",
-            "file": "لخص محتوى هذه الصورة كملاحظات دراسة.",
-            "pdf": "لخص محتوى هذه الصورة كملاحظات دراسة.",
-            "quiz": "اعمل اختبار سريع من محتوى هذه الصورة.",
-            "img": "حوّل هذه الصورة إلى وصف مناسب.",
-        }.get(pending, "")
-        instr = (want + " " + caption).strip()
-    await typing(context, msg.chat_id)
-    try:
-        photo = msg.photo[-1]
-        tg_file = await context.bot.get_file(photo.file_id)
-        data = bytes(await tg_file.download_as_bytearray())
-        b64 = base64.b64encode(data).decode("ascii")
-        parts = [
-            {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
-            {
-                "text": instr
-                or "اشرح/لخص محتوى هذه الصورة بلغة المستخدم للدراسة."
-            },
-        ]
-        answer = await vision_reply(
-            msg.chat_id, parts, caption or "[صورة]"
-        )
-    except Exception as e:
-        record_error("photo", str(e))
-        await msg.reply_text(f"ما كدرت أقرا الصورة: {e}")
-        return
-    await msg.reply_text(answer)
-
-
-DOC_CACHE: dict[int, str] = {}
-DOC_LANG: dict[int, str] = {}
-
-LANG_STR = {
-    "ar": "باللغة العربية",
-    "en": "باللغة الإنجليزية فقط English",
-    "both": (
-        "باللغتين معاً سطراً بسطر: اكتب كل سطر أو نقطة بالإنجليزية أولاً، "
-        "ثم مباشرة في السطر الذي يليه ترجمتها العربية، وهكذا لكل الأسئلة والخيارات والعناوين، "
-        "بحيث تكون الترجمة العربية جوا النص الإنجليزي مباشرة ولا تجمع لغة في قسم منفصل عن الأخرى"
-    ),
-}
-
-LANG_NAMES = {"ar": "العربية", "en": "English", "both": "عربي + English"}
-
-NOTES_FROM_FILE = (
-    "اعمل من محتوى الملف التالي ملخصاً/ملاحظات مفصلة ومنظمة {lang} تغطي كل أفكار الملف وفقره. "
-    "اجعلها غنية ومتنوعة بأشكال العرض المناسبة للسياق: "
-    "عناوين رئيسية تبدأ بـ # وعناوين فرعية تبدأ بـ ##، ونقاط تبدأ بـ -, "
-    "وجداول عندما تكون المقارنة مناسبة بهذا الشكل بالضبط: "
-    "| العمود الأول | العمود الثاني |\n|---|---|\n| قيمة | قيمة |، "
-    "وأسهم ← للتسلسل أو السبب والنتيجة (مثل: السبب ← النتيجة)، "
-    "وخريطة ذهنية نصية تحت عنوان # خريطة ذهنية: كل فرع رئيسي بسطر يبدأ بعلامة ثم "
-    "الأفرع الفرعية في سطور تالية تبدأ بمسافات (مثلاً فرع ثم ثلاث مسافات ثم تفصيله). "
-    "وبدون أي تنسيق ماركداون مثل ** أو *، وبدون أي حديث عن الملفات أو نسخ ولصق، "
-    "ولا تكتب اسم المؤلف أو الدكتور أو الجامعة أو رقم المحاضرة. "
-    "محتوى الملف:\n\n"
-)
-
-MCQ_FROM_FILE = (
-    "اعمل من محتوى الملف التالي امتحان اختيار من متعدد (MCQ) شامل {lang}. "
-    "وزّع الأسئلة على كل أقسام الملف وغطّ كل الأفكار المهمة، واجعل عددها بين 25 و40 سؤالاً. "
-    "اتبع هذا الشكل بالضبط:\n"
-    "# امتحان MCQ\n"
-    "1. نص السؤال\n"
-    "A) الخيار الأول\n"
-    "B) الخيار الثاني\n"
-    "C) الخيار الثالث\n"
-    "D) الخيار الرابع\n"
-    "(سطر فارغ)\n"
-    "2. نص السؤال الثاني\n"
-    "A) ...\n"
-    "...\n"
-    "وبعد كل الأسئلة:\n"
-    "# نموذج الأجوبة\n"
-    "1. B\n"
-    "2. A\n"
-    "قواعد مهمة:\n"
-    "- إذا كان السؤال بالإنجليزية فاكتب خياراته A) B) C) D)، "
-    "وإذا كان السؤال بالعربية فاكتب خياراته أ) ب) ج) د).\n"
-    "- في وضع الترجمة (إنجليزي ثم عربي): ترجم نص السؤال فقط وضع السطر العربي تحته. "
-    "أما الخيارات A) B) C) D) فاكتبها بالإنجليزية فقط بلا أي ترجمة عربية. "
-    "ونموذج الأجوبة يبقى بالحرف فقط (1. B) بلا ترجمة.\n"
-    "- ممنوع منعاً باتاً السؤال عن مؤلف الملف أو اسم الدكتور أو الجامعة أو المرحلة "
-    "أو رقم المحاضرة أو السنة أو اسم الملف؛ الأسئلة عن المحتوى العلمي فقط، "
-    "ولا تكتب اسم المؤلف في أي مكان بالامتحان.\n"
-    "- اترك سطراً فارغاً واحداً بين كل سؤال والذي يليه حتى يكون التنسيق مرتباً.\n"
-    "- كل خيار في سطر مستقل، لا تكتب أي ** أو *، لا تكتب حديثاً عن الملفات "
-    "أو تعليمات نسخ ولصق، ولا تعد نص السؤال في الأجوبة.\n"
-    "محتوى الملف:\n\n"
-)
-
-
-FLASHCARDS_FROM_FILE = (
-    "اعمل من محتوى الملف التالي 15 بطاقة مراجعة (سؤال وجواب) قصيرة وواضحة {lang} "
-    "تغطي أهم أفكار الملف وفقراته، بهذا الشكل:\n"
-    "# بطاقات مراجعة\n"
-    "1. س: ...\n"
-    "ج: ...\n"
-    "2. س: ...\n"
-    "ج: ...\n"
-    "وبدون أي ** أو * وبدون حديث عن الملفات. محتوى الملف:\n\n"
-)
-
-
-RICH_CACHE: dict[int, list] = {}
-
-
-def _docx_blocks(data: bytes) -> list:
-    from docx import Document
-    from docx.oxml.ns import qn
-    from docx.table import Table
-    from docx.text.paragraph import Paragraph
-
-    doc = Document(io.BytesIO(data))
-    blocks: list = []
-    last_text = ""
-    for child in doc.element.body.iterchildren():
-        if child.tag == qn("w:p"):
-            para = Paragraph(child, doc)
-            text = para.text.strip()
-            sizes = [r.font.size.pt for r in para.runs if r.font.size and r.text.strip()]
-            bold = any(r.bold for r in para.runs if r.text.strip())
-            sz = max(sizes) if sizes else 0
-            imgs = []
-            for blip in child.findall(".//" + qn("a:blip")):
-                rid = blip.get(qn("r:embed"))
-                if rid and rid in doc.part.related_parts:
-                    imgs.append(doc.part.related_parts[rid].blob)
-            if text:
-                if bold and sz >= 20:
-                    blocks.append(("h1", text))
-                elif bold and sz >= 13:
-                    blocks.append(("h2", text))
-                elif bold and len(text) <= 70:
-                    blocks.append(("h3", text))
-                else:
-                    blocks.append(("p", text))
-                last_text = text
-            for blob in imgs:
-                blocks.append(("img", (blob, last_text if len(last_text) <= 90 else "")))
-        elif child.tag == qn("w:tbl"):
-            tbl = Table(child, doc)
-            rows = [[c.text.strip() for c in r.cells] for r in tbl.rows]
-            rows = [r for r in rows if any(r)]
-            if rows:
-                blocks.append(("table", rows))
-    return blocks
-
-
-def _pdf_page_images(page) -> list:
-    out: list = []
-    try:
-        for im in page.images:
-            if getattr(im, "data", None):
-                out.append(im.data)
-    except Exception:
-        pass
-    if out:
-        return out
-    try:
-        res = page.get("/Resources") or {}
-        xobjs = res.get("/XObject") or {}
-        for _name, ref in xobjs.items():
-            try:
-                obj = ref.get_object()
-                if obj.get("/Subtype") == "/Image":
-                    raw = obj.get_data()
-                    if raw:
-                        out.append(raw)
-            except Exception:
-                continue
-    except Exception:
-        pass
-    return out
-
-
-def _looks_like_heading(line: str) -> bool:
-    if len(line) > 60 or not line:
-        return False
-    if line.endswith((".", ":", ";", "?", "!")):
-        return False
-    return not line.startswith(("•", "-", "*", "|"))
-
-
-def _pdf_blocks(data: bytes) -> list:
-    from pypdf import PdfReader
-
-    reader = PdfReader(io.BytesIO(data))
-    blocks: list = []
-    last_text = ""
-    for page in reader.pages:
-        text = repair_mojibake((page.extract_text() or "").strip())
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            if _looks_like_heading(line):
-                blocks.append(("h2", line))
-            else:
-                blocks.append(("p", line))
-            last_text = line
-        for blob in _pdf_page_images(page):
-            blocks.append(("img", (blob, last_text if len(last_text) <= 90 else "")))
-    return blocks
-
-
-def extract_doc_blocks(filename: str, data: bytes) -> list:
-    name = (filename or "").lower()
-    try:
-        if name.endswith(".docx"):
-            blocks = _docx_blocks(data)
-        elif name.endswith(".pdf") or data[:4] == b"%PDF":
-            blocks = _pdf_blocks(data)
-        else:
-            blocks = [("p", l.strip()) for l in data.decode("utf-8", errors="ignore").splitlines() if l.strip()]
-    except Exception:
-        log.warning("rich blocks failed", exc_info=True)
-        return []
-    total_img = sum(len(b[1][0]) for b in blocks if b[0] == "img")
-    if total_img > 15 * 1024 * 1024:
-        blocks = [b for b in blocks if b[0] != "img"]
-    return blocks
-
-
-def images_blocks(chat_id: int) -> list:
-    return [(b[0], b[1][0]) for b in RICH_CACHE.get(chat_id, []) if b[0] == "img"]
-
-
-def parse_img_markers(notes: str, img_blocks: list) -> list:
-    blocks: list = []
-    used = set()
-    for line in notes.splitlines():
-        if not line.strip():
-            continue
-        parts = re.split(r"\[\[IMG:(\d+)\]\]", line)
-        for idx, part in enumerate(parts):
-            if idx % 2 == 0:
-                t = part.strip()
-                if not t:
-                    continue
-                if t.startswith("##"):
-                    blocks.append(("h2", t.lstrip("#").strip()))
-                elif t.startswith("#"):
-                    blocks.append(("h1", t.lstrip("#").strip()))
-                else:
-                    blocks.append(("p", t))
-            else:
-                try:
-                    n = int(part)
-                except ValueError:
-                    continue
-                if 1 <= n <= len(img_blocks):
-                    used.add(n)
-                    blocks.append(("img", img_blocks[n - 1][1]))
-    for i, b in enumerate(img_blocks, 1):
-        if i not in used:
-            blocks.append(("img", b[1]))
-    return blocks
-
-
-def build_rich_docx(blocks: list) -> str:
-    from docx import Document
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
-    from docx.shared import Cm, Pt, RGBColor
-
-    doc = Document()
-    try:
-        doc.styles["Normal"].font.name = "Arial"
-        doc.styles["Normal"].font.size = Pt(11.5)
-    except Exception:
-        pass
-    sec = doc.sections[0]
-    sec.left_margin = Cm(1.9)
-    sec.right_margin = Cm(1.9)
-    sec.top_margin = Cm(1.7)
-    sec.bottom_margin = Cm(1.7)
-    for kind, val in blocks:
-        if kind in ("h1", "h2", "h3"):
-            level = {"h1": 1, "h2": 2, "h3": 3}[kind]
-            doc.add_heading(str(val), level=level)
-            para = doc.paragraphs[-1]
-            rgb = DOCX_HEADING_COLORS.get(level)
-            if rgb:
-                for run in para.runs:
-                    run.font.color.rgb = RGBColor(*rgb)
-        elif kind == "p":
-            para = doc.add_paragraph(str(val))
-            para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-        elif kind == "img":
-            blob, _cap = (val if isinstance(val, tuple) else (val, ""))
-            fd, tmp = tempfile.mkstemp(suffix=".png")
-            os.close(fd)
-            try:
-                with open(tmp, "wb") as fh:
-                    fh.write(blob)
-                doc.add_picture(tmp, width=Cm(15.5))
-                doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
-            except Exception:
-                pass
-            finally:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-        elif kind == "table":
-            rows = val
-            ncol = max(len(r) for r in rows)
-            table = doc.add_table(rows=0, cols=ncol)
-            try:
-                table.style = "Light Grid Accent 1"
-            except Exception:
-                pass
-            for ri, row in enumerate(rows):
-                cs = table.add_row().cells
-                for ci in range(ncol):
-                    cs[ci].text = row[ci] if ci < len(row) else ""
-                    if ri == 0:
-                        for para in cs[ci].paragraphs:
-                            for run in para.runs:
-                                run.bold = True
-    fd, path = tempfile.mkstemp(suffix=".docx")
-    os.close(fd)
-    doc.save(path)
-    return path
-
-
-async def build_rich_pdf(blocks: list) -> str:
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-    from reportlab.lib.units import cm
-    from reportlab.lib.utils import ImageReader
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
-    from reportlab.platypus import Image as RLImage
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-
-    ok = await _ensure_pdf_font()
-    if ok:
-        pdfmetrics.registerFont(TTFont("Amiri", PDF_FONT_PATH))
-
-    def shape(s: str) -> str:
-        try:
-            import arabic_reshaper
-            from bidi.algorithm import get_display
-
-            return get_display(arabic_reshaper.reshape(s))
-        except Exception:
-            return s
-
-    def esc(s: str) -> str:
-        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-    font = "Amiri" if ok else "Helvetica"
-    styles = getSampleStyleSheet()
-    st = {
-        "h1": ParagraphStyle("h1", parent=styles["Heading1"], fontName=font, alignment=2,
-                             fontSize=18, leading=26, textColor=colors.HexColor("#17365D")),
-        "h2": ParagraphStyle("h2", parent=styles["Heading2"], fontName=font, alignment=2,
-                             fontSize=14.5, leading=22, textColor=colors.HexColor("#0F6B78")),
-        "h3": ParagraphStyle("h3", parent=styles["Heading3"], fontName=font, alignment=2,
-                             fontSize=12.5, leading=19, textColor=colors.HexColor("#5B3A8E")),
-        "p": ParagraphStyle("p", parent=styles["BodyText"], fontName=font, alignment=2,
-                            fontSize=11.5, leading=19),
-    }
-    cell = ParagraphStyle("c", parent=styles["BodyText"], fontName=font, alignment=1,
-                          fontSize=10, leading=15)
-    cell_head = ParagraphStyle("ch", parent=cell, textColor=colors.HexColor("#FFFFFF"))
-    capst = ParagraphStyle("cap", parent=styles["BodyText"], fontName=font, alignment=2,
-                           fontSize=9, leading=14, textColor=colors.HexColor("#666666"))
-    story = []
-    for kind, val in blocks:
-        if kind in ("h1", "h2", "h3", "p"):
-            story.append(Paragraph(shape(esc(str(val))) if ok else str(val), st[kind]))
-            story.append(Spacer(1, 3 if kind == "p" else 6))
-        elif kind == "img":
-            blob, cap = (val if isinstance(val, tuple) else (val, ""))
-            try:
-                reader = ImageReader(io.BytesIO(blob))
-                iw, ih = reader.getSize()
-                w = 16 * cm
-                h = w * ih / iw if iw else 9 * cm
-                if h > 20 * cm:
-                    h = 20 * cm
-                    w = h * iw / ih
-                story.append(RLImage(ImageReader(io.BytesIO(blob)), width=w, height=h))
-                if cap:
-                    story.append(Paragraph(shape(esc(str(cap))) if ok else str(cap), capst))
-                story.append(Spacer(1, 8))
-            except Exception:
-                pass
-        elif kind == "table":
-            rows = val
-            ncol = max(len(r) for r in rows)
-            data = []
-            for ri, r in enumerate(rows):
-                data.append([
-                    Paragraph(shape(esc(r[c])) if c < len(r) and r[c] else "",
-                              cell_head if ri == 0 else cell)
-                    for c in range(ncol)
-                ])
-            tbl = Table(data, repeatRows=1)
-            tbl.setStyle(TableStyle([
-                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#9AA7B4")),
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ]))
-            story.append(tbl)
-            story.append(Spacer(1, 8))
-    fd, path = tempfile.mkstemp(suffix=".pdf")
-    os.close(fd)
-
-    def _pagenum(canv, doc):
-        try:
-            canv.saveState()
-            canv.setFont("Helvetica", 9)
-            canv.drawCentredString(A4[0] / 2, 1.1 * cm, str(doc.page))
-            canv.restoreState()
-        except Exception:
-            pass
-
-    doc = SimpleDocTemplate(path, pagesize=A4, rightMargin=1.9 * cm, leftMargin=1.9 * cm,
-                            topMargin=1.7 * cm, bottomMargin=1.7 * cm)
-    doc.build(story or [Spacer(1, 10)], onFirstPage=_pagenum, onLaterPages=_pagenum)
     return path
 
 
@@ -5154,7 +3857,7 @@ async def _reply_document(msg, path: str, filename: str, caption: str) -> None:
 
 
 async def _send_docx(msg, notes: str, filename: str, caption: str) -> None:
-    path = build_docx(notes)
+    path = await asyncio.to_thread(build_docx, notes)
     try:
         await _reply_document(msg, path, filename, caption)
     finally:
@@ -5232,7 +3935,12 @@ async def run_doc_action(msg, action: str) -> None:
         condensed = COND_CACHE.get(chat_id)
         if not condensed:
             await _set_menu_text(msg, "⏳ الملف طويل — أقسّمه وألخّص كل جزء...")
-            condensed = await condense_text(chat_id, text)
+            try:
+                condensed = await condense_text(chat_id, text)
+            except GeminiError as e:
+                record_error("doc-chunk", str(e))
+                await msg.reply_text(str(e))
+                return
             COND_CACHE[chat_id] = condensed
         text = condensed
     lang = DOC_LANG.get(chat_id, "ar")
@@ -5265,7 +3973,7 @@ async def run_doc_action(msg, action: str) -> None:
             return
         blocks = parse_img_markers(notes, imgs)
         try:
-            path = build_rich_docx(blocks)
+            path = await asyncio.to_thread(build_rich_docx, blocks)
             try:
                 await _reply_document(msg, path, "AI_ADM_Smart.docx",
                                       "النسخة المحسّنة بالذكاء الاصطناعي + صور الملف ✨")
@@ -5288,7 +3996,7 @@ async def run_doc_action(msg, action: str) -> None:
                 path = await build_rich_pdf(blocks)
                 fname, cap = "AI_ADM_Rich.pdf", "النسخة المنسقة PDF جاهزة 🖼"
             else:
-                path = build_rich_docx(blocks)
+                path = await asyncio.to_thread(build_rich_docx, blocks)
                 fname, cap = "AI_ADM_Rich.docx", "النسخة المنسقة Word جاهزة 🖼"
             try:
                 await _reply_document(msg, path, fname, cap)
@@ -5391,7 +4099,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     try:
         tg_file = await context.bot.get_file(doc.file_id)
         data = bytes(await tg_file.download_as_bytearray())
-        text = extract_text(doc.file_name or "", data)
+        text = await asyncio.to_thread(extract_text, doc.file_name or "", data)
     except Exception as e:
         record_error("document", str(e))
         await msg.reply_text(f"ما كدرت أقرا الملف: {e}")
@@ -5399,13 +4107,17 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not text.strip():
         await msg.reply_text("الملف ما بيه نص أقراه (يمكن صور ممسوحة).")
         return
+    if len(text) > MAX_DOC_CHARS:
+        await msg.reply_text(
+            f"⚠️ الملف طويل جداً: راح أقرا أول {MAX_DOC_CHARS * 100 // len(text)}% منه فقط. قسّمه حتى ما يضيع شي."
+        )
     clipped = text[:MAX_DOC_CHARS]
     DOC_CACHE[msg.chat_id] = clipped
     COND_CACHE.pop(msg.chat_id, None)
     if len(DOC_CACHE) > 50:
         DOC_CACHE.pop(next(iter(DOC_CACHE)))
     try:
-        RICH_CACHE[msg.chat_id] = extract_doc_blocks(doc.file_name or "", data)
+        RICH_CACHE[msg.chat_id] = await asyncio.to_thread(extract_doc_blocks, doc.file_name or "", data)
         if len(RICH_CACHE) > 20:
             RICH_CACHE.pop(next(iter(RICH_CACHE)))
     except Exception:
@@ -5502,7 +4214,7 @@ def main() -> None:
         raise SystemExit("TELEGRAM_BOT_TOKEN is not set")
     if not GEMINI_API_KEY:
         raise SystemExit("GEMINI_API_KEY is not set")
-    app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(_post_init).concurrent_updates(PerChatProcessor()).build()
     app.add_error_handler(on_error)
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("start", cmd_start))
@@ -5527,6 +4239,8 @@ def main() -> None:
     app.add_handler(CommandHandler("pdf", cmd_pdf))
     app.add_handler(CommandHandler("img", cmd_img))
     app.add_handler(CommandHandler("quiz", cmd_quiz))
+    app.add_handler(CommandHandler("review", cmd_review))
+    app.add_handler(CommandHandler("note", cmd_save))
     app.add_handler(CommandHandler("save", cmd_save))
     app.add_handler(CommandHandler("notes", cmd_notes))
     app.add_handler(CommandHandler("shownote", cmd_shownote))
@@ -5572,3 +4286,7 @@ def run_forever() -> None:
 
 if __name__ == "__main__":
     run_forever()
+
+# patched: ban+review
+
+# patched: fixes2
