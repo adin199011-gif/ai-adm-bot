@@ -29,6 +29,8 @@ jobs:
             openssl enc -d -aes-256-cbc -pbkdf2 -in ai_adm.sqlite3.enc -out ai_adm.sqlite3 -pass env:PASS || rm -f ai_adm.sqlite3
           fi
       - run: pip install -r requirements.txt
+      - name: Apply patches
+        run: python patch_bot.py || true
       - name: Run bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
