@@ -30,7 +30,7 @@ jobs:
           fi
       - run: pip install -r requirements.txt
       - name: Apply patches
-        run: python patch_bot.py || true
+        run: python patch_bot.py
       - name: Run bot
         env:
           TZ: Asia/Baghdad
