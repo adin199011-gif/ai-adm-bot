@@ -32,7 +32,7 @@ jobs:
       - name: Apply patches
         run: python patch_bot.py
       - name: Apply update patch
-        run: git apply --whitespace=nowarn next.patch
+        run: python apply_patch.py
       - name: Run bot
         env:
           TZ: Asia/Baghdad
