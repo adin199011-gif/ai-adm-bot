@@ -1,0 +1,201 @@
+diff --git a/bot.py b/bot.py
+index f0ceff7..eddda63 100644
+--- a/bot.py
++++ b/bot.py
+@@ -127,7 +127,7 @@ HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
+ • /model: اختيار النموذج (تلقائي / Gemini / Groq / Cloudflare)
+ • /id: يعرض رقم حسابك
+ • /quiz موضوع: اختبار تفاعلي بالأزرار — تصحيح فوري ودرجة
+-• /review: يراجعك بأسئلة كنت غلط بيها
++• /review: يراجعك بأسئلة كنت غلط بيها — ترجع بعد يوم، 3 أيام، أسبوع
+ • /progress: تقدمك في الاختبارات ونقاط الضعف
+ • /say نص (أو /say سمعني سورة الفاتحة): يرد عليك برسالة صوتية
+ • /translate نص: ترجمة (أو /translate en نص)
+@@ -338,13 +338,21 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
+         if st["i"] < len(st["qs"]):
+             await send_quiz_question(context, chat_id, st)
+         else:
++            uid = update.effective_user.id if update.effective_user else chat_id
+             try:
+-                uid = update.effective_user.id if update.effective_user else chat_id
+                 add_result(uid, st.get("topic") or "عام", st["score"], len(st["qs"]))
+-                if st.get("wrong"):
++            except Exception:
++                log.exception("add_result failed")
++            try:
++                if st.get("review"):
++                    wrong_rids = {
++                        q.get("_rid") for q in (st.get("wrong") or []) if q.get("_rid")
++                    }
++                    reschedule_wrong(uid, st.get("rids") or [], wrong_rids)
++                elif st.get("wrong"):
+                     save_wrong(uid, st.get("topic") or "عام", st["wrong"])
+             except Exception:
+-                log.exception("save result failed")
++                log.exception("save/schedule failed")
+             tail = "" if st["score"] == len(st["qs"]) else (chr(10) + "أخطاؤك محفوظة — اكتب /review ونراجعها سوا")
+             await q.message.reply_text(
+                 f"🏁 خلص الاختبار — نتيجتك {st['score']} من {len(st['qs'])}" + tail
+@@ -851,7 +859,7 @@ def _analytics_db(conn: sqlite3.Connection) -> None:
+     )
+     conn.execute(
+         "CREATE TABLE IF NOT EXISTS errors ("
+-        "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, where TEXT, text TEXT)"
++        "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, \"where\" TEXT, text TEXT)"
+     )
+     conn.execute(
+         "CREATE TABLE IF NOT EXISTS topics ("
+@@ -931,7 +939,7 @@ def record_error(where: str, text: str) -> None:
+         try:
+             _analytics_db(conn)
+             conn.execute(
+-                "INSERT INTO errors (ts, where, text) VALUES (?, ?, ?)",
++                "INSERT INTO errors (ts, \"where\", text) VALUES (?, ?, ?)",
+                 (time.time(), (where or "")[:60], (str(text) or "")[:500]),
+             )
+             conn.execute(
+@@ -949,7 +957,7 @@ def errors_text() -> str:
+     try:
+         _analytics_db(conn)
+         rows = conn.execute(
+-            "SELECT ts, where, text FROM errors ORDER BY id DESC LIMIT 15"
++            "SELECT ts, \"where\", text FROM errors ORDER BY id DESC LIMIT 15"
+         ).fetchall()
+     finally:
+         conn.close()
+@@ -1014,8 +1022,14 @@ def _wrong_db(conn: sqlite3.Connection) -> None:
+     conn.execute(
+         "CREATE TABLE IF NOT EXISTS wrongq ("
+         "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, topic TEXT, "
+-        "payload TEXT NOT NULL, ts REAL NOT NULL)"
++        "payload TEXT NOT NULL, ts REAL NOT NULL, "
++        "stage INTEGER NOT NULL DEFAULT 1, due REAL NOT NULL DEFAULT 0)"
+     )
++    cols = {row[1] for row in conn.execute("PRAGMA table_info(wrongq)")}
++    if "stage" not in cols:
++        conn.execute("ALTER TABLE wrongq ADD COLUMN stage INTEGER NOT NULL DEFAULT 1")
++    if "due" not in cols:
++        conn.execute("ALTER TABLE wrongq ADD COLUMN due REAL NOT NULL DEFAULT 0")
+ 
+ 
+ def save_wrong(user_id: int, topic: str, qs: list) -> None:
+@@ -1025,9 +1039,17 @@ def save_wrong(user_id: int, topic: str, qs: list) -> None:
+         conn = _db()
+         try:
+             _wrong_db(conn)
++            now = time.time()
+             conn.execute(
+-                "INSERT INTO wrongq (user_id, topic, payload, ts) VALUES (?, ?, ?, ?)",
+-                (user_id, (topic or "عام")[:120], json.dumps(qs, ensure_ascii=False), time.time()),
++                "INSERT INTO wrongq (user_id, topic, payload, ts, stage, due) "
++                "VALUES (?, ?, ?, ?, 1, ?)",
++                (
++                    user_id,
++                    (topic or "عام")[:120],
++                    json.dumps(qs, ensure_ascii=False),
++                    now,
++                    now + 86400,
++                ),
+             )
+             conn.execute(
+                 "DELETE FROM wrongq WHERE id NOT IN (SELECT id FROM wrongq ORDER BY id DESC LIMIT 300)"
+@@ -1039,6 +1061,72 @@ def save_wrong(user_id: int, topic: str, qs: list) -> None:
+         log.exception("save_wrong failed")
+ 
+ 
++def due_wrong(user_id: int, limit: int = 5) -> list:
++    """Wrong questions whose review time has come; each carries its row id."""
++    import json
++
++    out: list = []
++    conn = _db()
++    try:
++        _wrong_db(conn)
++        rows = conn.execute(
++            "SELECT id, payload FROM wrongq WHERE user_id = ? AND due <= ? "
++            "ORDER BY due ASC, id ASC LIMIT 20",
++            (user_id, time.time()),
++        ).fetchall()
++        for rid, payload in rows:
++            try:
++                qs = json.loads(payload)
++            except Exception:
++                continue
++            row_qs = [q for q in qs if isinstance(q, dict) and q.get("opts")]
++            if not row_qs:
++                continue
++            # لا نقسم صفًا على مراجعتين: إما نعرض كل أسئلته أو نؤجله للمرة القادمة
++            if out and len(out) + len(row_qs) > limit:
++                break
++            for q in row_qs:
++                q = dict(q)
++                q["_rid"] = rid
++                out.append(q)
++            if len(out) >= limit:
++                break
++    finally:
++        conn.close()
++    return out
++
++
++def reschedule_wrong(user_id: int, rids: list, wrong_rids: set) -> None:
++    """1 day, 3 days, 7 days; a miss drops the row back to 1 day."""
++    delays = [86400, 3 * 86400, 7 * 86400]
++    conn = _db()
++    try:
++        _wrong_db(conn)
++        for rid in rids:
++            row = conn.execute(
++                "SELECT stage FROM wrongq WHERE id = ? AND user_id = ?", (rid, user_id)
++            ).fetchone()
++            if not row:
++                continue
++            stage = int(row[0] or 1)
++            if rid in wrong_rids:
++                stage = 1
++            else:
++                stage += 1
++            if stage > len(delays):
++                conn.execute(
++                    "DELETE FROM wrongq WHERE id = ? AND user_id = ?", (rid, user_id)
++                )
++            else:
++                conn.execute(
++                    "UPDATE wrongq SET stage = ?, due = ? WHERE id = ? AND user_id = ?",
++                    (stage, time.time() + delays[stage - 1], rid, user_id),
++                )
++        conn.commit()
++    finally:
++        conn.close()
++
++
+ def pop_wrong(user_id: int, limit: int = 5) -> list:
+     import json
+ 
+@@ -2673,14 +2761,22 @@ async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
+     touch_user(update)
+     msg = update.message
+     uid = update.effective_user.id
+-    qs = pop_wrong(uid, 5)
++    qs = due_wrong(uid, 5)
+     if not qs:
+         await msg.reply_text(
+-            "ما عندك أخطاء محفوظة. أي اختبار تخلصه بأخطاء تنحفظ تلقائياً، وبعدين /review يراجعك بيها."
++            "ماكو أسئلة مستحقة للمراجعة هسه. الأخطاء ترجع بعد يوم، وبعدها 3 أيام، وبعدها أسبوع."
+         )
+         return
+-    QUIZ_STATE[msg.chat_id] = {"qs": qs, "i": 0, "score": 0, "topic": "مراجعة الأخطاء"}
+-    await msg.reply_text(f"🔁 نراجع أخطاءك — {len(qs)} أسئلة كنت غلط بيها")
++    rids = sorted({q.get("_rid") for q in qs if q.get("_rid")})
++    QUIZ_STATE[msg.chat_id] = {
++        "qs": qs,
++        "i": 0,
++        "score": 0,
++        "topic": "مراجعة الأخطاء",
++        "review": True,
++        "rids": rids,
++    }
++    await msg.reply_text(f"🔁 نراجع أخطاءك — {len(qs)} أسئلة صار وقتها")
+     await send_quiz_question(context, msg.chat_id, QUIZ_STATE[msg.chat_id])
+ 
+ 
