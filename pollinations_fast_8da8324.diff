@@ -1,0 +1,18 @@
+--- a/bot.py
++++ b/bot.py
+@@ -1549,13 +1549,13 @@
+             return r.content
+         if attempt == 0:
+-            wait = 45
++            wait = 15
+             ra = r.headers.get("retry-after")
+             if ra:
+                 try:
+                     wait = int(float(ra))
+                 except ValueError:
+                     pass
+-            await asyncio.sleep(max(5, min(wait, 70)))
++            await asyncio.sleep(max(5, min(wait, 30)))
+     if last_status == 402:
+         raise GeminiError("خدمة الصور المجانية عندها حد صورة كل 45 ثانية. جرّب بعد دقيقة.")
+     if last_status != 200:

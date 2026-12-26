@@ -1,0 +1,8 @@
+--- a/bot.py
++++ b/bot.py
+@@ -157,7 +157,7 @@
+ 
+     wait = 45
+ 
+-    ra = r.headers.get("retry-after")
++    ra = r.headers.get("retry-after")
