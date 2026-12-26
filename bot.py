@@ -2775,11 +2775,22 @@ async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     touch_user(update)
     msg = update.message
     uid = update.effective_user.id
-    qs = due_wrong(uid, 5)
+    # /review N — عدد الأسئلة (افتراضي 5، حد أقصى 30)
+    REVIEW_MAX = 30
+    limit = 5
+    args = context.args or []
+    if args and args[0].lstrip("+-").isdigit():
+        try:
+            n = int(args[0])
+            if 1 <= n <= REVIEW_MAX:
+                limit = n
+        except ValueError:
+            pass
+    qs = due_wrong(uid, limit)
     used_anytime = False
     line = f"🔁 نراجع أخطاءك — {len(qs)} أسئلة صار وقتها"
     if not qs:
-        qs = due_wrong(uid, 5, any_time=True)
+        qs = due_wrong(uid, limit, any_time=True)
         line = f"🔁 ماكو شي مستحق اليوم، بس هذي أخطاؤك المحفوظة — {len(qs)} أسئلة كنت غلط بيها"
         used_anytime = True
     if not qs:
