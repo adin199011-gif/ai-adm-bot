@@ -484,6 +484,41 @@ def touch_user(update: Update) -> None:
         conn.close()
 
 
+def vacuum_db(force: bool = False) -> bool:
+    """VACUUM the database at most once every 7 days (no data deleted)."""
+    try:
+        conn = _db()
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+            row = conn.execute("SELECT v FROM meta WHERE k = 'vacuum_ts'").fetchone()
+            now = time.time()
+            last = 0.0
+            if row:
+                try:
+                    last = float(row[0])
+                except (TypeError, ValueError):
+                    last = 0.0
+            if not force and now - last < 7 * 86400:
+                return False
+            conn.commit()
+        finally:
+            conn.close()
+        vc = sqlite3.connect(DB_PATH, timeout=30)
+        try:
+            vc.execute("VACUUM")
+            vc.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+            vc.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('vacuum_ts', ?)", (str(now),)
+            )
+            vc.commit()
+        finally:
+            vc.close()
+        return True
+    except Exception:
+        log.warning("vacuum failed", exc_info=True)
+        return False
+
+
 def stats_text() -> str:
     conn = _db()
     try:
@@ -1554,14 +1589,14 @@ async def pollinations_image(prompt: str) -> bytes:
         if r.status_code == 200 and r.content and "image" in r.headers.get("content-type", ""):
             return r.content
         if attempt == 0:
-            wait = 45
+            wait = 15
             ra = r.headers.get("retry-after")
             if ra:
                 try:
                     wait = int(float(ra))
                 except ValueError:
                     pass
-            await asyncio.sleep(max(5, min(wait, 70)))
+            await asyncio.sleep(max(5, min(wait, 30)))
     if last_status == 402:
         raise GeminiError("خدمة الصور المجانية عندها حد صورة كل 45 ثانية. جرّب بعد دقيقة.")
     if last_status != 200:
@@ -2494,6 +2529,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
         await update.message.reply_text("هذا الأمر للمالك فقط.")
         return
+    vacuum_db()
     await update.message.reply_text(stats_text())
 
 
