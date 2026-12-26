@@ -303,6 +303,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     data = q.data or ""
     if update.effective_user is not None and not allowed(update):
+        await q.answer()
         return
     if data.startswith("qa:"):
         await q.answer()
@@ -3090,6 +3091,12 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     sent = 0
     failed = 0
     for (uid,) in rows:
+        if is_banned(uid):
+            failed += 1
+            continue
+        if ALLOWED_USER_IDS and uid not in ALLOWED_USER_IDS:
+            failed += 1
+            continue
         try:
             await context.bot.send_message(chat_id=uid, text=text[:3900])
             sent += 1
