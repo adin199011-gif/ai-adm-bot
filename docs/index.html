@@ -102,9 +102,14 @@
   var tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
   var inTg = !!(tg && tg.initData);
   if (tg) { try { tg.ready(); tg.expand(); } catch(e){} }
+  function closeNow(){
+    if (!tg) return;
+    try { tg.close(); } catch(e){}
+    setTimeout(function(){ try { tg.close(); } catch(e){} }, 400);
+  }
   function send(cmd){
     if (inTg) {
-      try { tg.sendData(cmd); setTimeout(function(){ try{ tg.close(); }catch(e){} }, 150); return; } catch(e){}
+      try { tg.sendData(cmd); closeNow(); return; } catch(e){}
     }
     window.location.href = TG_LINK;
   }
