@@ -100,18 +100,13 @@
 <script>
   var TG_LINK = "https://t.me/DR_ADM_Bot";
   var tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
-  var inTg = !!(tg && tg.initData);
   if (tg) { try { tg.ready(); tg.expand(); } catch(e){} }
-  function closeNow(){
-    if (!tg) return;
-    try { tg.close(); } catch(e){}
-    setTimeout(function(){ try { tg.close(); } catch(e){} }, 400);
-  }
   function send(cmd){
-    if (inTg) {
-      try { tg.sendData(cmd); closeNow(); return; } catch(e){}
+    var link = TG_LINK + "?start=" + encodeURIComponent(cmd);
+    if (tg && tg.openTelegramLink) {
+      try { tg.openTelegramLink(link); return; } catch(e){}
     }
-    window.location.href = TG_LINK;
+    window.location.href = link;
   }
   function openBot(){ window.location.href = TG_LINK; }
   function shareBot(){
