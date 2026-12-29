@@ -1,0 +1,106 @@
+--- a/bot.py
++++ b/bot.py
+@@ -810,6 +810,46 @@
+     conn.execute(
+         "CREATE TABLE IF NOT EXISTS prefs (chat_id INTEGER PRIMARY KEY, model TEXT)"
+     )
++    try:
++        conn.execute("ALTER TABLE prefs ADD COLUMN length TEXT")
++    except sqlite3.OperationalError:
++        pass
++
++
++LENGTH_NAMES = {"short": "قصير", "normal": "عادي", "detailed": "مفصل"}
++LENGTH_HINTS = {
++    "short": "أجب باختصار شديد: أهم النقاط فقط، بأقل من 60 كلمة، بلا مقدمات.",
++    "normal": "",
++    "detailed": "أجب بتفصيل: شرح خطوة بخطوة مع مثال وسبب لكل خطوة.",
++}
++
++
++def get_length_pref(chat_id) -> str:
++    if not chat_id:
++        return "normal"
++    conn = _db()
++    try:
++        _prefs_db(conn)
++        row = conn.execute(
++            "SELECT length FROM prefs WHERE chat_id = ?", (chat_id,)
++        ).fetchone()
++    finally:
++        conn.close()
++    return row[0] if row and row[0] in LENGTH_NAMES else "normal"
++
++
++def set_length_pref(chat_id: int, choice: str) -> None:
++    conn = _db()
++    try:
++        _prefs_db(conn)
++        conn.execute(
++            "INSERT INTO prefs (chat_id, length) VALUES (?, ?) "
++            "ON CONFLICT(chat_id) DO UPDATE SET length = excluded.length",
++            (chat_id, choice),
++        )
++        conn.commit()
++    finally:
++        conn.close()
+ 
+ 
+ def get_model_pref(chat_id) -> str:
+@@ -1549,8 +1589,12 @@
+ 
+ async def chat_reply(chat_id: int, user_parts: list[dict], user_note: str) -> str:
+     contents = get_history(chat_id) + [{"role": "user", "parts": user_parts}]
++    system = SYSTEM_CHAT
++    hint = LENGTH_HINTS.get(get_length_pref(chat_id), "")
++    if hint:
++        system = system + "\n" + hint
+     answer = await gemini_generate(
+-        contents, system=SYSTEM_CHAT, max_tokens=2048, chat_id=chat_id
++        contents, system=system, max_tokens=2048, chat_id=chat_id
+     )
+     add_history(chat_id, "user", user_note)
+     add_history(chat_id, "model", answer)
+@@ -2527,6 +2571,34 @@
+     )
+ 
+ 
++async def cmd_length(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
++    if not allowed(update):
++        return await deny(update)
++    touch_user(update)
++    chat_id = update.effective_chat.id
++    arg = (context.args[0].strip().lower() if context.args else "")
++    aliases = {
++        "short": "short", "قصير": "short", "ق": "short",
++        "normal": "normal", "عادي": "normal", "طبيعي": "normal",
++        "detailed": "detailed", "مفصل": "detailed", "تفصيلي": "detailed",
++    }
++    if not arg:
++        cur = get_length_pref(chat_id)
++        await update.message.reply_text(
++            f"✍️ طول الرد الحالي: {LENGTH_NAMES[cur]}\n"
++            "غيّره: /length short أو /length normal أو /length detailed"
++        )
++        return
++    choice = aliases.get(arg)
++    if not choice:
++        await update.message.reply_text(
++            "ما فهمت. اكتب: /length short أو /length normal أو /length detailed"
++        )
++        return
++    set_length_pref(chat_id, choice)
++    await update.message.reply_text(f"✅ صار طول الرد: {LENGTH_NAMES[choice]}")
++
++
+ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+     await update.message.reply_text(str(update.effective_user.id))
+ 
+@@ -4555,6 +4627,7 @@
+     app.add_handler(CommandHandler("start", cmd_start))
+     app.add_handler(CommandHandler("help", cmd_help))
+     app.add_handler(CommandHandler("model", cmd_model))
++    app.add_handler(CommandHandler("length", cmd_length))
+     app.add_handler(CommandHandler("id", cmd_id))
+     app.add_handler(CommandHandler("stats", cmd_stats))
+     app.add_handler(CommandHandler("users", cmd_users))
