@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>AI ADM — مساعدك للدراسة</title>
+<meta name="theme-color" content="#0f1a17">
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   :root{
@@ -11,11 +12,14 @@
     --text:#eaf5f0; --muted:#9db8ad; --accent:#39d98a; --accent2:#2bb673;
   }
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,Arial,sans-serif;padding:16px 14px 34px}
-  header{text-align:center;padding:10px 0 18px}
-  .logo{width:68px;height:68px;border-radius:20px;margin:0 auto 10px;background:linear-gradient(135deg,var(--accent),#12886b);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:22px;color:#06231a}
-  h1{font-size:22px;margin:0 0 4px}
-  .sub{color:var(--muted);font-size:13px;margin:0}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,Arial,sans-serif;padding:12px 14px 34px}
+  .hero{position:relative;border-radius:24px;overflow:hidden;border:1px solid var(--line);box-shadow:0 18px 40px rgba(0,0,0,.45);aspect-ratio:16/10;background:#0b1512}
+  .hero img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 40%;display:block}
+  .hero .veil{position:absolute;inset:0;background:linear-gradient(180deg,rgba(9,20,17,.15) 0%,rgba(9,20,17,.55) 55%,rgba(9,20,17,.96) 100%)}
+  .hero .inner{position:absolute;inset:auto 0 0 0;padding:18px 18px 16px;display:flex;align-items:flex-end;gap:12px}
+  .logo{width:54px;height:54px;border-radius:16px;background:linear-gradient(135deg,var(--accent),#12886b);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px;color:#06231a;flex:0 0 auto;box-shadow:0 6px 16px rgba(0,0,0,.35)}
+  .hero h1{font-size:22px;margin:0 0 2px;letter-spacing:.2px}
+  .hero .sub{color:#cfe6dc;font-size:12px;line-height:1.5;margin:0}
   h2{font-size:16px;margin:24px 0 10px;color:var(--accent)}
   .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
   .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px}
@@ -33,11 +37,18 @@
 </style>
 </head>
 <body>
-<header>
-  <div class="logo">ADM</div>
-  <h1>AI ADM</h1>
-  <p class="sub">مساعدك الدراسي على تلغرام — شرح، ملخصات، اختبارات، صور وتذكيرات</p>
-</header>
+
+<div class="hero">
+  <img src="IMG-20261224-WA0008.jpeg" alt="AI ADM">
+  <div class="veil"></div>
+  <div class="inner">
+    <div class="logo">ADM</div>
+    <div>
+      <h1>AI ADM</h1>
+      <p class="sub">مساعدك الدراسي على تلغرام — شرح، ملخصات، اختبارات، صور وتذكيرات</p>
+    </div>
+  </div>
+</div>
 
 <h2>أزرار سريعة</h2>
 <div class="quick">
