@@ -13,11 +13,12 @@
   }
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,Arial,sans-serif;padding:12px 14px 34px}
-  .hero{position:relative;border-radius:24px;overflow:hidden;border:1px solid var(--line);box-shadow:0 18px 40px rgba(0,0,0,.45);aspect-ratio:16/10;background:#0b1512}
-  .hero img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 40%;display:block}
-  .hero .veil{position:absolute;inset:0;background:linear-gradient(180deg,rgba(9,20,17,.15) 0%,rgba(9,20,17,.55) 55%,rgba(9,20,17,.96) 100%)}
-  .hero .inner{position:absolute;inset:auto 0 0 0;padding:18px 18px 16px;display:flex;align-items:flex-end;gap:12px}
-  .logo{width:54px;height:54px;border-radius:16px;background:linear-gradient(135deg,var(--accent),#12886b);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px;color:#06231a;flex:0 0 auto;box-shadow:0 6px 16px rgba(0,0,0,.35)}
+  .hero{position:relative;border-radius:24px;overflow:hidden;border:1px solid var(--line);box-shadow:0 18px 40px rgba(0,0,0,.45);aspect-ratio:1/1;background:#0b1512}
+  .hero .pic{position:absolute;inset:0;background-image:url('IMG-20261224-WA0008.jpeg');background-size:contain;background-repeat:no-repeat;background-position:center top;background-color:#0b1219}
+  .hero .blur{position:absolute;inset:-20px;background-image:url('IMG-20261224-WA0008.jpeg');background-size:cover;background-position:center;filter:blur(22px) brightness(.45);opacity:.55}
+  .hero .veil{position:absolute;inset:0;background:linear-gradient(180deg,rgba(9,20,17,0) 55%,rgba(9,20,17,.55) 78%,rgba(9,20,17,.97) 100%)}
+  .hero .inner{position:absolute;inset:auto 0 0 0;padding:16px 16px 14px;display:flex;align-items:flex-end;gap:12px}
+  .logo{width:52px;height:52px;border-radius:16px;background:linear-gradient(135deg,var(--accent),#12886b);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:17px;color:#06231a;flex:0 0 auto;box-shadow:0 6px 16px rgba(0,0,0,.35)}
   .hero h1{font-size:22px;margin:0 0 2px;letter-spacing:.2px}
   .hero .sub{color:#cfe6dc;font-size:12px;line-height:1.5;margin:0}
   h2{font-size:16px;margin:24px 0 10px;color:var(--accent)}
@@ -39,7 +40,8 @@
 <body>
 
 <div class="hero">
-  <img src="IMG-20261224-WA0008.jpeg" alt="AI ADM">
+  <div class="blur"></div>
+  <div class="pic"></div>
   <div class="veil"></div>
   <div class="inner">
     <div class="logo">ADM</div>
