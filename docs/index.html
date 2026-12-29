@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AI ADM — مساعدك للدراسة</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root{
+    --bg:#0f1a17; --card:#172622; --card2:#1d2f2a; --line:#274038;
+    --text:#eaf5f0; --muted:#9db8ad; --accent:#39d98a; --accent2:#2bb673;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,Arial,sans-serif;padding:16px 14px 34px}
+  header{text-align:center;padding:10px 0 18px}
+  .logo{width:68px;height:68px;border-radius:20px;margin:0 auto 10px;background:linear-gradient(135deg,var(--accent),#12886b);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:22px;color:#06231a}
+  h1{font-size:22px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:13px;margin:0}
+  h2{font-size:16px;margin:24px 0 10px;color:var(--accent)}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px}
+  .card .t{font-weight:700;font-size:14px;margin-bottom:4px}
+  .card .d{color:var(--muted);font-size:12px;line-height:1.6}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:10px 12px;margin-bottom:8px}
+  .row .cmd{font-family:ui-monospace,Menlo,Consolas,monospace;color:var(--accent);font-size:13px;direction:ltr;unicode-bidi:embed}
+  .row .what{font-size:12px;color:var(--muted);text-align:left;flex:1}
+  .btn{display:block;width:100%;border:0;border-radius:14px;padding:13px;font-size:15px;font-weight:700;margin-top:10px;color:#06231a;background:linear-gradient(135deg,var(--accent),var(--accent2))}
+  .btn.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+  .quick{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .quick button{background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:12px 10px;color:var(--text);font-size:13px;font-weight:600}
+  footer{margin-top:26px;text-align:center;color:var(--muted);font-size:12px}
+  a{color:var(--accent)}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">ADM</div>
+  <h1>AI ADM</h1>
+  <p class="sub">مساعدك الدراسي على تلغرام — شرح، ملخصات، اختبارات، صور وتذكيرات</p>
+</header>
+
+<h2>أزرار سريعة</h2>
+<div class="quick">
+  <button onclick="send('quiz')">🎯 اختبار سريع</button>
+  <button onclick="send('review')">🔁 مراجعة أخطائي</button>
+  <button onclick="send('plan')">🗓️ خطة مراجعة</button>
+  <button onclick="send('flashcards')">🃏 بطاقات</button>
+  <button onclick="send('exam')">📝 امتحان</button>
+  <button onclick="send('help')">❓ كل الأوامر</button>
+</div>
+
+<h2>شنو يكدر يسوي؟</h2>
+<div class="grid">
+  <div class="card"><div class="t">💬 محادثة وشرح</div><div class="d">يسأل بلسانك يشرح بلغة بسيطة خطوة بخطوة</div></div>
+  <div class="card"><div class="t">📄 ملفات وملخصات</div><div class="d">أرسل ملف PDF أو Word ويكون منه ملخص وأسئلة</div></div>
+  <div class="card"><div class="t">🎯 اختبارات</div><div class="d">اختيار من متعدد تفاعلي بالأزرار مع النتيجة</div></div>
+  <div class="card"><div class="t">🔁 مراجعة الأخطاء</div><div class="d">يحفظ غلطاتك ويرجّعها بتكرار متباعد 1-3-7</div></div>
+  <div class="card"><div class="t">🖼️ صور</div><div class="d">توليد صور من وصفك بـ /img</div></div>
+  <div class="card"><div class="t">🎙️ صوت وترجمة</div><div class="d">يفرّغ رسائلك الصوتية ويترجم</div></div>
+  <div class="card"><div class="t">⏰ تذكيرات</div><div class="d">«ذكرني بعد ساعة أراجع الفصل» بلسان طبيعي</div></div>
+  <div class="card"><div class="t">📚 ملفات جاهزة</div><div class="d">Word و PDF بجداول وألوان</div></div>
+</div>
+
+<h2>أهم الأوامر</h2>
+<div class="row"><span class="cmd">/quiz الموضوع</span><span class="what">اختبار من 5 أسئلة تفاعلي</span></div>
+<div class="row"><span class="cmd">/exam الموضوع</span><span class="what">امتحان 25+ سؤال</span></div>
+<div class="row"><span class="cmd">/review 10</span><span class="what">مراجعة أخطائك المحفوظة</span></div>
+<div class="row"><span class="cmd">/explain موضوع</span><span class="what">شرح مبسط من الصفر</span></div>
+<div class="row"><span class="cmd">/sum</span><span class="what">تلخيص نص أو رسالة مردود عليها</span></div>
+<div class="row"><span class="cmd">/file ملخص …</span><span class="what">ملف Word جاهز</span></div>
+<div class="row"><span class="cmd">/pdf ملخص …</span><span class="what">ملف PDF منسق</span></div>
+<div class="row"><span class="cmd">/img وصف</span><span class="what">توليد صورة</span></div>
+<div class="row"><span class="cmd">/plan</span><span class="what">خطة مراجعة</span></div>
+<div class="row"><span class="cmd">/flashcards</span><span class="what">بطاقات حفظ</span></div>
+<div class="row"><span class="cmd">/remind 30m نص</span><span class="what">أو «ذكرني بعد ساعة …»</span></div>
+<div class="row"><span class="cmd">/length short</span><span class="what">طول الرد: قصير / عادي / مفصل</span></div>
+<div class="row"><span class="cmd">/model</span><span class="what">اختيار النموذج</span></div>
+<div class="row"><span class="cmd">/progress</span><span class="what">تقدمك وإحصائياتك</span></div>
+<div class="row"><span class="cmd">/translate en نص</span><span class="what">ترجمة</span></div>
+<div class="row"><span class="cmd">/new</span><span class="what">محادثة جديدة</span></div>
+
+<button class="btn" onclick="openBot()">افتح البوت</button>
+<button class="btn ghost" onclick="shareBot()">شارك البوت</button>
+
+<footer>AI ADM — من صنع 𝑃𝐻.𝑨𝑯𝑴𝑬𝑫 𝑱.𝑯.</footer>
+
+<script>
+  var tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+  if (tg) { try { tg.ready(); tg.expand(); } catch(e){} }
+  function send(cmd){
+    if (tg) {
+      try { tg.sendData(cmd); tg.close(); return; } catch(e){}
+    }
+    window.location.href = "https://t.me/PallyAI_bot";
+  }
+  function openBot(){
+    window.location.href = "https://t.me/PallyAI_bot";
+  }
+  function shareBot(){
+    var url = "https://t.me/PallyAI_bot";
+    if (navigator.share) { navigator.share({title:"AI ADM", url:url}); }
+    else { window.open("https://t.me/share/url?url=" + encodeURIComponent(url), "_blank"); }
+  }
+</script>
+</body>
+</html>
