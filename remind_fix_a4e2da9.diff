@@ -1,0 +1,31 @@
+--- a/bot.py
++++ b/bot.py
+@@ -1277,7 +1277,7 @@
+     t = (text or "").strip()
+     m = re.search(
+         r"بعد\s+(?:(\d+)\s*)?(?:و\s*)?(نص|نصف|ربع)?\s*"
+-        r"(دقيقة|دقيقه|دقائق|دقايق|ساعة|ساعه|ساعات|ساعتين|يومين|يوم|أيام|ايام|أسبوع|اسبوع)",
++        r"(دقيقتين|دقيقتان|دقيقة|دقيقه|دقائق|دقايق|ساعة|ساعه|ساعات|ساعتين|يومين|يوم|أيام|ايام|أسبوع|اسبوع)",
+         t,
+     )
+     if m:
+@@ -1296,7 +1296,9 @@
+             num = num * 0.5
+         elif frac == "ربع":
+             num = num * 0.25
+-        if unit.startswith("دق"):
++        if unit in ("دقيقتين", "دقيقتان"):
++            secs = 120
++        elif unit.startswith("دق"):
+             secs = num * 60
+         elif unit == "ساعتين":
+             secs = 7200
+@@ -4697,7 +4699,7 @@
+                     mark_reminder_sent(rid)
+         except Exception:
+             log.exception("reminder loop failed")
+-        await asyncio.sleep(30)
++        await asyncio.sleep(5)
+ 
+ 
+ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
