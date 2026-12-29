@@ -25,7 +25,14 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from deep_translator import GoogleTranslator
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    MenuButtonWebApp,
+    ReplyKeyboardMarkup,
+    Update,
+    WebAppInfo,
+)
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
@@ -4710,10 +4717,44 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.exception("unhandled error", exc_info=context.error)
 
 
+WEBAPP_URL = "https://adin199011-gif.github.io/ai-adm-bot/"
+
+
 async def _post_init(application: Application) -> None:
     if not WEBHOOK_URL:
         await _health_server()
+    try:
+        await application.bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(
+                text="القائمة", web_app=WebAppInfo(url=WEBAPP_URL)
+            )
+        )
+    except Exception:
+        log.warning("set menu button failed", exc_info=True)
     asyncio.create_task(_reminder_loop(application))
+
+
+async def on_web_app_data(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    msg = update.message
+    wad = getattr(msg, "web_app_data", None)
+    data = (wad.data if wad else "").strip().lower()
+    handlers = {
+        "quiz": cmd_quiz,
+        "review": cmd_review,
+        "plan": cmd_plan,
+        "flashcards": cmd_flashcards,
+        "exam": cmd_exam,
+        "help": cmd_help,
+    }
+    handler = handlers.get(data)
+    if handler is None:
+        await msg.reply_text("اختر زر من القائمة واكتب طلبك هنا.")
+        return
+    context.args = []
+    await handler(update, context)
 
 
 def main() -> None:
@@ -4760,6 +4801,7 @@ def main() -> None:
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("remind", cmd_remind))
     app.add_handler(CommandHandler("reminders", cmd_reminders))
+    app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, on_web_app_data))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
