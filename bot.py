@@ -72,7 +72,7 @@ BACKUP_AI_MODEL = (os.environ.get("BACKUP_AI_MODEL") or "").strip()
 AUTHOR_NAME = os.environ.get("AUTHOR_NAME") or "𝑃𝐻.𝑨𝑯𝑴𝑬𝑫 𝑱.𝑯."
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT") or 0)
-HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "20"))
+HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "12"))
 MAX_FILE_MB = 20
 MAX_TEXT_CHARS = 100000
 MAX_DOC_CHARS = 600000
@@ -207,6 +207,8 @@ QUIZ_PROMPT = (
     "أ) ...\n"
     "الإجابة: أ\n\n"
     "وهكذا خمسة أسئلة. لا تكتب أي شرح ولا أي جملة قبل أو بعد. "
+    "قواعد الدقة: لا تخترع أرقاماً أو مصادر أو أسماء أدوية أو جرعات، "
+    "وإذا ما أنت متأكد من معلومة فلا تسأل عنها. "
     "الموضوع:\n\n"
 )
 
