@@ -2645,6 +2645,20 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
     touch_user(update)
+    payload = ((context.args or [""])[0] or "").strip().lower()
+    start_map = {
+        "quiz": cmd_quiz,
+        "review": cmd_review,
+        "plan": cmd_plan,
+        "flashcards": cmd_flashcards,
+        "exam": cmd_exam,
+        "help": cmd_help,
+    }
+    handler = start_map.get(payload)
+    if handler is not None and handler is not cmd_help:
+        context.args = []
+        await handler(update, context)
+        return
     await update.message.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
 
 
