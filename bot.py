@@ -211,6 +211,8 @@ MODEL_NAMES = {
 LETTERS = {"أ": 0, "ا": 0, "ب": 1, "ج": 2, "د": 3, "A": 0, "B": 1, "C": 2, "D": 3}
 
 QUIZ_STATE: dict[int, dict] = {}
+TEACH_STATE: dict[int, dict] = {}
+FLASH_STATE: dict[int, dict] = {}
 
 QUIZ_PROMPT = (
     "اعمل اختباراً قصيراً من 5 أسئلة اختيار من متعدد عن الموضوع التالي، بلغة المستخدم، "
@@ -385,6 +387,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     data = q.data or ""
     if update.effective_user is not None and not allowed(update):
         await q.answer()
+        return
+    if data.startswith("fc:"):
+        await fc_callback(update, context)
         return
     if data.startswith("qa:"):
         await q.answer()
@@ -577,6 +582,76 @@ def cache_get(chat_id: int, text: str, length_pref: str):
     if not row or time.time() - row[1] > CACHE_TTL:
         return None
     return row[0]
+
+
+CACHE_GLOBAL_TTL = 3 * 86400
+
+
+def _cache_global_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS cache_global (k TEXT PRIMARY KEY, v TEXT NOT NULL, ts REAL NOT NULL)"
+    )
+
+
+def _gkey(text: str, length_pref: str) -> str:
+    import hashlib
+
+    norm = re.sub(r"[\s\u064B-\u0652]+", " ", (text or "").strip().lower())
+    return hashlib.sha1(f"{length_pref}|{norm}".encode("utf-8")).hexdigest()
+
+
+def gcache_get(text: str, length_pref: str):
+    if len(text or "") < 24:
+        return None
+    conn = _db()
+    try:
+        _cache_global_db(conn)
+        row = conn.execute(
+            "SELECT v, ts FROM cache_global WHERE k = ?", (_gkey(text, length_pref),)
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row or time.time() - row[1] > CACHE_GLOBAL_TTL:
+        return None
+    return row[0]
+
+
+def gcache_put(text: str, length_pref: str, value: str) -> None:
+    if len(text or "") < 24 or not value:
+        return
+    conn = _db()
+    try:
+        _cache_global_db(conn)
+        conn.execute(
+            "INSERT INTO cache_global (k, v, ts) VALUES (?, ?, ?) "
+            "ON CONFLICT(k) DO UPDATE SET v = excluded.v, ts = excluded.ts",
+            (_gkey(text, length_pref), value, time.time()),
+        )
+        conn.execute("DELETE FROM cache_global WHERE ts < ?", (time.time() - CACHE_GLOBAL_TTL,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def bump_usage(user_id: int, kind: str) -> None:
+    try:
+        day = time.strftime("%Y-%m-%d")
+        conn = _db()
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS usage (user_id INTEGER NOT NULL, day TEXT NOT NULL, "
+                "kind TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, day, kind))"
+            )
+            conn.execute(
+                "INSERT INTO usage (user_id, day, kind, n) VALUES (?, ?, ?, 1) "
+                "ON CONFLICT(user_id, day, kind) DO UPDATE SET n = n + 1",
+                (user_id, day, kind),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        log.debug("usage bump failed", exc_info=True)
 
 
 def cache_put(chat_id: int, text: str, length_pref: str, value: str) -> None:
@@ -1942,6 +2017,11 @@ async def chat_reply(chat_id: int, user_parts: list[dict], user_note: str) -> st
             add_history(chat_id, "user", user_note)
             add_history(chat_id, "model", cached)
             return cached
+        gcached = gcache_get(user_note, length_pref)
+        if gcached:
+            add_history(chat_id, "user", user_note)
+            add_history(chat_id, "model", gcached)
+            return gcached
     contents = get_history(chat_id) + [{"role": "user", "parts": user_parts}]
     system = SYSTEM_CHAT
     hint = LENGTH_HINTS.get(length_pref, "")
@@ -1958,6 +2038,8 @@ async def chat_reply(chat_id: int, user_parts: list[dict], user_note: str) -> st
     add_history(chat_id, "model", answer)
     if text_only:
         cache_put(chat_id, user_note, length_pref, answer)
+        gcache_put(user_note, length_pref, answer)
+    bump_usage(chat_id, "chat")
     asyncio.create_task(_maybe_extract_memory(chat_id, user_note))
     return answer
 
@@ -1965,6 +2047,20 @@ async def chat_reply(chat_id: int, user_parts: list[dict], user_note: str) -> st
 GEMINI_STREAM_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
 )
+
+
+def _extract_json(text: str):
+    if not text:
+        return None
+    i = text.find("{")
+    j = text.rfind("}")
+    if i < 0 or j < i:
+        return None
+    try:
+        obj = json.loads(text[i:j + 1])
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
 
 
 def _live_clean(text: str) -> str:
@@ -2119,12 +2215,16 @@ async def gemini_image(prompt: str) -> bytes:
     raise GeminiError("ما وصلت صورة من الموديل.")
 
 
-async def pollinations_image(prompt: str) -> bytes:
+POLL_SIZES = {"1:1": (1024, 1024), "16:9": (1280, 720), "9:16": (720, 1280), "4:3": (1024, 768)}
+
+
+async def pollinations_image(prompt: str, aspect: str = "1:1") -> bytes:
     base = POLLINATIONS_URL.format(prompt=urllib.parse.quote(prompt))
     sep = "&" if "?" in base else "?"
+    pw, ph = POLL_SIZES.get(aspect, (1024, 1024))
     last_status = None
     for attempt in range(2):
-        url = f"{base}{sep}width=1024&height=1024&seed={int(time.time()) + attempt}"
+        url = f"{base}{sep}width={pw}&height={ph}&seed={int(time.time()) + attempt}"
         async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
             r = await client.get(url)
         last_status = r.status_code
@@ -2215,10 +2315,68 @@ async def together_image(prompt: str) -> bytes:
 ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
 
 
+IMG_SCHEMA_PROMPT = (
+    "Turn this image request (Arabic, possibly Iraqi dialect) into a JSON plan for an image "
+    "generator. Return ONLY JSON, no explanation, no Arabic letters:\n"
+    '{"subject":"...","style":"...","lighting":"...","mood":"...","composition":"...",'
+    '"background":"...","aspect":"1:1|4:3|16:9|9:16","keywords":["...","..."]}\n'
+    "Perceive the real intent, pick the best aspect for the subject, and give 3-6 keywords.\n\n"
+)
+
+
+async def _structured_prompt(text: str):
+    """Ask Gemini for a JSON plan and flatten it to one English prompt. None on failure."""
+    try:
+        raw = await asyncio.wait_for(
+            gemini_generate(
+                [{"role": "user", "parts": [{"text": IMG_SCHEMA_PROMPT + text[:1500]}]}],
+                max_tokens=600,
+            ),
+            timeout=25,
+        )
+    except Exception as e:
+        log.warning("structured prompt failed: %s", type(e).__name__)
+        return None
+    if not raw or ARABIC_RE.search(raw):
+        return None
+    i, j = raw.find("{"), raw.rfind("}")
+    if i < 0 or j < i:
+        return None
+    try:
+        d = json.loads(raw[i:j + 1])
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+    parts = []
+    for key, label in (
+        ("subject", ""),
+        ("background", "background"),
+        ("lighting", "lighting"),
+        ("composition", "composition"),
+        ("style", "art style"),
+        ("mood", "mood"),
+    ):
+        v = str(d.get(key) or "").strip()
+        if v:
+            parts.append(v if not label else f"{label}: {v}")
+    kws = [str(k).strip() for k in (d.get("keywords") or []) if str(k).strip()][:6]
+    if kws:
+        parts.append(", ".join(kws))
+    out = ", ".join(parts).strip()
+    if len(out) < 12 or ARABIC_RE.search(out):
+        return None
+    return out
+
+
 async def to_english(text: str) -> str:
     """Turn an Arabic description into an English image prompt."""
     if not ARABIC_RE.search(text):
         return text
+    # 0) structured JSON plan (richer and more consistent)
+    plan = await _structured_prompt(text)
+    if plan:
+        return plan
     # 1) Gemini understands Iraqi dialect and can add visual detail
     try:
         out = await asyncio.wait_for(
@@ -2257,7 +2415,7 @@ async def to_english(text: str) -> str:
     return text
 
 
-async def make_image(prompt: str) -> bytes:
+async def make_image(prompt: str, aspect: str = "1:1") -> bytes:
     prompt = await to_english(prompt)
     if "highly detailed" not in prompt:
         prompt += ", highly detailed, sharp focus, clean composition, best quality"
@@ -2274,6 +2432,8 @@ async def make_image(prompt: str) -> bytes:
     last_error = None
     for name, fn in providers:
         try:
+            if name == "pollinations":
+                return await fn(prompt, aspect=aspect)
             return await fn(prompt)
         except Exception as e:
             last_error = e
@@ -3103,6 +3263,35 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(HELP_TEXT, reply_markup=SECTION_KB)
 
 
+async def cmd_usage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    if not ADMIN_ID or update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("هذا الأمر للمدير فقط.")
+        return
+    conn = _db()
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS usage (user_id INTEGER NOT NULL, day TEXT NOT NULL, "
+            "kind TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, day, kind))"
+        )
+        rows = conn.execute(
+            "SELECT day, kind, SUM(n) FROM usage GROUP BY day, kind ORDER BY day DESC LIMIT 60"
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        await update.message.reply_text("ماكو استخدام مسجل بعد.")
+        return
+    by_day: dict = {}
+    for day, kind, n in rows:
+        by_day.setdefault(day, []).append(f"{kind}={n}")
+    lines = ["📊 الاستخدام (آخر أيام):"]
+    for day in sorted(by_day, reverse=True)[:7]:
+        lines.append(f"• {day}: " + ", ".join(by_day[day]))
+    await update.message.reply_text("\n".join(lines)[:3900])
+
+
 async def cmd_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -3480,8 +3669,116 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(raw[:3900])
         return
     QUIZ_STATE[msg.chat_id] = {"qs": qs, "i": 0, "score": 0, "topic": topic[:80]}
+    bump_usage(update.effective_user.id, "quiz")
     await msg.reply_text(f"🎯 اختبار {len(qs)} أسئلة — اختر الجواب من الأزرار")
     await send_quiz_question(context, msg.chat_id, QUIZ_STATE[msg.chat_id])
+
+
+TEACH_PROMPT = (
+    "أنت مدرّس خاص. الموضوع: {topic}. اطرح سؤالاً واحداً متوسط الصعوبة لتقييم مستوى الطالب، "
+    "بلا شرح وبلا إجابة. السؤال قصير وواضح، بلغة المستخدم."
+)
+TEACH_EVAL_PROMPT = (
+    "أنت مدرّس خاص يقيّم جواب الطالب عن سؤاله في موضوع: {topic}.\n"
+    "السؤال: {q}\nجواب الطالب: {a}\n"
+    'أعد JSON فقط: {"verdict":"correct|partial|wrong","score":0-10,'
+    '"feedback":"جملة قصيرة تُصحّح الفهم","next":"سؤال تالٍ أصعب قليلاً، أو نص فارغ إذا الطالب جاهز"}'
+)
+
+
+async def _teach_question(topic: str, chat_id: int) -> str:
+    return await gemini_generate(
+        [{"role": "user", "parts": [{"text": TEACH_PROMPT.format(topic=topic)[:1500]}]}],
+        max_tokens=400,
+        chat_id=chat_id,
+    )
+
+
+async def cmd_teach(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    if over_daily_limit(update):
+        await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
+        return
+    msg = update.message
+    topic = " ".join(context.args).strip()
+    if not topic:
+        await msg.reply_text(
+            "اكتب: /teach الموضوع — مثال: /teach الفيزياء\n"
+            "أنا أسألك وأنت تجاوب، وأصحّحلك وأنتقل لأصعب. /stopteach لإيقاف الجلسة."
+        )
+        return
+    await typing(context, msg.chat_id)
+    try:
+        q = await _teach_question(topic, msg.chat_id)
+    except Exception as e:
+        record_error("teach", str(e))
+        await msg.reply_text(f"ما كدرت أبدأ الجلسة: {e}")
+        return
+    TEACH_STATE[msg.chat_id] = {"topic": topic[:80], "q": q, "scores": []}
+    add_topic("teach", topic)
+    await msg.reply_text(f"🎓 جلسة تعليمية: {topic[:80]}\n\n{q}\n\n(/stopteach للإيقاف)")
+
+
+async def cmd_stopteach(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    chat_id = update.message.chat_id
+    st = TEACH_STATE.pop(chat_id, None)
+    if not st:
+        await update.message.reply_text("ماكو جلسة تعليمية شغالة.")
+        return
+    sc = st.get("scores") or []
+    avg = round(sum(sc) / len(sc), 1) if sc else 0
+    await update.message.reply_text(f"🛑 وقفت الجلسة. متوسط درجاتك: {avg}/10")
+
+
+async def handle_teach_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    msg = update.message
+    chat_id = msg.chat_id
+    st = TEACH_STATE.get(chat_id)
+    if not st:
+        return False
+    ans = (msg.text or "").strip()
+    if not ans:
+        return False
+    await typing(context, chat_id)
+    try:
+        raw = await gemini_generate(
+            [{"role": "user", "parts": [{"text": TEACH_EVAL_PROMPT.format(
+                topic=st["topic"], q=st["q"][:800], a=ans[:800])[:2500]}]}],
+            max_tokens=600,
+            chat_id=chat_id,
+        )
+    except Exception as e:
+        record_error("teach-eval", str(e))
+        await msg.reply_text(f"ما كدرت أصحّح: {e}")
+        return True
+    data = _extract_json(raw) or {}
+    verdict = str(data.get("verdict") or "").lower()
+    emoji = {"correct": "✅", "partial": "🟡", "wrong": "❌"}.get(verdict, "🟡")
+    try:
+        score = max(0, min(10, int(float(data.get("score", 5)))))
+    except Exception:
+        score = 5
+    feedback = str(data.get("feedback") or "").strip()[:1200]
+    nxt = str(data.get("next") or "").strip()
+    st["scores"].append(score)
+    bump_usage(update.effective_user.id, "teach")
+    out = f"{emoji} {score}/10"
+    if feedback:
+        out += f"\n{feedback}"
+    if nxt:
+        st["q"] = nxt
+        out += f"\n\n➡️ {nxt[:1500]}"
+    else:
+        TEACH_STATE.pop(chat_id, None)
+        sc = st.get("scores") or [score]
+        avg = round(sum(sc) / len(sc), 1)
+        out += f"\n\n🏁 خلصت الجلسة — متوسطك {avg}/10 على {len(sc)} أسئلة"
+    await reply_long(msg, out)
+    return True
 
 
 async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3700,6 +3997,48 @@ async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(answer[:3900])
 
 
+FLASH_PROMPT = (
+    "اعمل 8 بطاقات مراجعة قصيرة وواضحة عن الموضوع التالي بلغة المستخدم. "
+    'أعد JSON فقط بهذا الشكل بلا أي شرح: {"cards":[{"q":"سؤال","a":"جواب قصير"}]}. '
+    "الأسئلة من نفس مستوى المحتوى، والجواب لا يزيد عن سطرين.\n\nالموضوع:\n"
+)
+
+
+async def _send_flashcard(context, chat_id: int) -> None:
+    st = FLASH_STATE.get(chat_id)
+    if not st:
+        return
+    i = st["i"]
+    cards = st["cards"]
+    if i >= len(cards):
+        FLASH_STATE.pop(chat_id, None)
+        done = st.get("known", 0)
+        total = len(cards)
+        extra = ""
+        if st.get("unk"):
+            extra = "\n\n📌 تحتاج مراجعة:\n" + "\n".join(
+                f"• {q[:100]}" for q in st["unk"][:8]
+            )
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"🏁 خلصت البطاقات ({done}/{total} عرفتها).{extra}",
+        )
+        return
+    c = cards[i]
+    kb = InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("🔁 اقلب", callback_data=f"fc:flip:{i}"),
+            InlineKeyboardButton("✅ أعرفها", callback_data=f"fc:ok:{i}"),
+            InlineKeyboardButton("❌ ما أعرفها", callback_data=f"fc:no:{i}"),
+        ]]
+    )
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"🃏 ({i + 1}/{len(cards)}) {str(c.get('q', ''))[:3500]}",
+        reply_markup=kb,
+    )
+
+
 async def cmd_flashcards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -3707,28 +4046,81 @@ async def cmd_flashcards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if over_daily_limit(update):
         await update.message.reply_text("وصلت للحد اليومي، جرب باچر.")
         return
+    msg = update.message
     topic = " ".join(context.args).strip()
     if not topic:
         await update.message.reply_text("اكتب: /flashcards الموضوع — مثال: /flashcards الخلية")
         return
-    await typing(context, update.effective_chat.id)
+    await typing(context, msg.chat_id)
     try:
-        answer = await gemini_generate(
-            get_history(update.effective_chat.id)
-            + [{"role": "user", "parts": [{"text":
-                "اعمل 10 بطاقات مراجعة (سؤال وجواب) قصيرة وواضحة عن الموضوع التالي، "
-                "بلغة المستخدم، بهذا الشكل:\n🃏 س: ...\n✅ ج: ...\n\nالموضوع:\n\n" + topic[:MAX_TEXT_CHARS]}]}],
+        raw = await gemini_generate(
+            [{"role": "user", "parts": [{"text": FLASH_PROMPT + topic[:1500]}]}],
             max_tokens=2048,
-            chat_id=update.effective_chat.id,
+            chat_id=msg.chat_id,
         )
     except Exception as e:
         record_error("flashcards", str(e))
-        await update.message.reply_text(f"ما كدرت أعمل البطاقات: {e}")
+        await msg.reply_text(f"ما كدرت أعمل البطاقات: {e}")
         return
-    add_history(update.effective_chat.id, "user", "/flashcards " + topic[:200])
-    add_history(update.effective_chat.id, "model", answer[:2000])
+    data = _extract_json(raw)
+    cards = []
+    if data and isinstance(data.get("cards"), list):
+        for c in data["cards"]:
+            if isinstance(c, dict) and str(c.get("q", "")).strip():
+                cards.append({"q": str(c.get("q", "")).strip(), "a": str(c.get("a", "")).strip()})
+    if not cards:
+        await msg.reply_text("ما كدرت أطلع البطاقات، جرب مرة ثانية.")
+        return
+    add_history(msg.chat_id, "user", "/flashcards " + topic[:200])
+    add_history(msg.chat_id, "model", "[بطاقات تفاعلية]")
     add_topic("flashcards", topic)
-    await update.message.reply_text(answer[:3900])
+    bump_usage(update.effective_user.id, "flashcards")
+    FLASH_STATE[msg.chat_id] = {"cards": cards[:10], "i": 0, "known": 0, "unk": [], "topic": topic[:80]}
+    await _send_flashcard(context, msg.chat_id)
+
+
+async def fc_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if q is None:
+        return
+    data = q.data or ""
+    if not allowed(update):
+        await q.answer()
+        return
+    chat_id = q.message.chat_id
+    st = FLASH_STATE.get(chat_id)
+    if not st:
+        await q.answer("خلصت الجلسة. ابدأ /flashcards من جديد.", show_alert=True)
+        return
+    try:
+        _t, act, i_s = data.split(":")
+        i = int(i_s)
+    except Exception:
+        await q.answer()
+        return
+    if i != st["i"]:
+        await q.answer()
+        return
+    c = st["cards"][i]
+    if act == "flip":
+        await q.answer()
+        await q.message.reply_text(f"💡 {str(c.get('a', ''))[:3500]}")
+        return
+    if act == "ok":
+        st["known"] += 1
+        await q.answer("✅")
+    elif act == "no":
+        st.setdefault("unk", []).append(str(c.get("q", "")))
+        await q.answer("📌 حفظتها للمراجعة")
+    else:
+        await q.answer()
+        return
+    try:
+        await q.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    st["i"] += 1
+    await _send_flashcard(context, chat_id)
 
 
 async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4250,6 +4642,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if re.match(r"^https?://\S+$", text):
         await on_link(update, context, text)
         return
+    if msg.chat_id in TEACH_STATE:
+        if await handle_teach_answer(update, context):
+            return
     pending = PENDING.pop(msg.chat_id, None)
     if pending:
         context.args = text.split()
@@ -5319,6 +5714,7 @@ async def _post_init(application: Application) -> None:
             [
                 BotCommand("start", "ابدأ — الأقسام"),
                 BotCommand("help", "المساعدة"),
+                BotCommand("teach", "جلسة تعليمية"),
                 BotCommand("quiz", "اختبار سريع MCQ"),
                 BotCommand("exam", "امتحان تجريبي"),
                 BotCommand("review", "راجع أخطاءك"),
@@ -5418,6 +5814,9 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("teach", cmd_teach))
+    app.add_handler(CommandHandler("stopteach", cmd_stopteach))
+    app.add_handler(CommandHandler("usage", cmd_usage))
     app.add_handler(CommandHandler("memory", cmd_memory))
     app.add_handler(CommandHandler("remember", cmd_remember))
     app.add_handler(CommandHandler("forget", cmd_forget))
