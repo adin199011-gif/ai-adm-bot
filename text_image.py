@@ -1,0 +1,141 @@
+"""Arabic text-card images (Quran verses, duas, poems) drawn in code with Amiri."""
+from __future__ import annotations
+
+import io
+import json
+import logging
+
+log = logging.getLogger("ai-adm")
+
+TEXT_CARD_PROMPT = (
+    "الطلب التالي يريد صورة فيها كتابة نص عربي (سورة، آية، دعاء، حديث، شعر، حكمة...). "
+    "أعد JSON فقط بهذا الشكل بلا أي شرح:\n"
+    '{"title":"سورة الفاتحة","lines":["سطر","سطر"],"source":"مكية","footer":"صدق الله العظيم"}\n'
+    "القواعد: title عنوان قصير؛ lines النص كاملاً بالتشكيل الصحيح مقسماً أسطراً قصيرة "
+    "(25-35 حرفاً للسطر) بلا أرقام آيات؛ source سطر صغير مثل اسم السورة أو قائلها أو فارغ؛ "
+    "footer سطر ختامي قصير أو فارغ. إذا الطلب مو نص عربي أعد {} فقط.\n\n"
+)
+
+CARD_WORDS = (
+    "سورة", "القرآن", "قرآن", "آية", "اية", "آيات", "ايات", "دعاء", "أدعية", "ادعية",
+    "أذكار", "اذكار", "حديث", "شعر", "قصيدة", "بيت", "حكمة", "مخطوطة", "خط عربي", "نص",
+)
+
+
+def looks_like_text_card(text: str) -> bool:
+    t = text or ""
+    return any(k in t for k in CARD_WORDS)
+
+
+def _extract_json(text: str):
+    if not text:
+        return None
+    t = text.strip()
+    i = t.find("{")
+    j = t.rfind("}")
+    if i < 0 or j < i:
+        return None
+    try:
+        obj = json.loads(t[i:j + 1])
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _ar_shape(s: str) -> str:
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+
+        return get_display(arabic_reshaper.reshape(s or ""), base_dir="R")
+    except Exception:
+        return s or ""
+
+
+def render_text_png(data: dict) -> bytes:
+    import bot
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    title = str(data.get("title") or "").strip()
+    lines = [str(x).strip() for x in (data.get("lines") or []) if str(x).strip()]
+    source = str(data.get("source") or "").strip()
+    footer = str(data.get("footer") or "").strip()
+    if not lines:
+        raise ValueError("empty text")
+
+    def _font(path, size):
+        try:
+            try:
+                return ImageFont.truetype(path, size, layout_engine=ImageFont.Layout.BASIC)
+            except Exception:
+                return ImageFont.truetype(path, size)
+        except Exception:
+            return ImageFont.load_default()
+
+    f_title = _font(bot.PDF_BOLD_PATH, 72)
+    f_line = _font(bot.PDF_FONT_PATH, 50)
+    f_small = _font(bot.PDF_FONT_PATH, 38)
+
+    W = 1080
+    line_h = 84
+    head = 150 if title else 60
+    body_h = len(lines) * line_h
+    tail = (70 if source else 0) + (90 if footer else 0)
+    H = head + body_h + tail + 190
+
+    paper = (250, 246, 234)
+    ink = (34, 52, 44)
+    gold = (176, 140, 88)
+    green = (44, 88, 70)
+    img = Image.new("RGB", (W, H), paper)
+    d = ImageDraw.Draw(img)
+    d.rectangle([30, 30, W - 30, H - 30], outline=gold, width=4)
+    d.rectangle([48, 48, W - 48, H - 48], outline=(200, 172, 128), width=2)
+
+    y = 80
+    if title:
+        d.text((W // 2, y + 44), _ar_shape(title), font=f_title, fill=green, anchor="mm")
+        y += 108
+        d.line([(W // 2 - 150, y), (W // 2 + 150, y)], fill=gold, width=3)
+        d.ellipse([W // 2 - 9, y - 9, W // 2 + 9, y + 9], fill=gold)
+        y += 42
+
+    for ln in lines:
+        d.text((W // 2, y + line_h // 3), _ar_shape(ln), font=f_line, fill=ink, anchor="mm")
+        y += line_h
+
+    if source:
+        y += 18
+        d.text((W // 2, y + 24), _ar_shape(source), font=f_small, fill=gold, anchor="mm")
+        y += 54
+    if footer:
+        y += 20
+        d.text((W // 2, y + 24), _ar_shape(footer), font=f_small, fill=green, anchor="mm")
+
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+async def text_card_from_request(msg, prompt: str) -> bool:
+    import bot
+
+    try:
+        raw = await bot.gemini_generate(
+            [{"role": "user", "parts": [{"text": TEXT_CARD_PROMPT + prompt[:1500]}]}],
+            max_tokens=2048,
+            chat_id=msg.chat_id,
+        )
+        data = _extract_json(raw)
+        if not data or not data.get("lines"):
+            return False
+        await bot._ensure_pdf_font()
+        await bot._ensure_pdf_bold()
+        png = render_text_png(data)
+        title = str(data.get("title") or "").strip()
+        await msg.reply_photo(photo=io.BytesIO(png), caption=(title or "نص")[:200])
+        return True
+    except Exception as e:
+        log.warning("text card failed: %s", e)
+        return False
