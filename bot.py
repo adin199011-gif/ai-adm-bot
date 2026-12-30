@@ -3688,7 +3688,7 @@ TEACH_EVAL_PROMPT = (
 
 async def _teach_question(topic: str, chat_id: int) -> str:
     return await gemini_generate(
-        [{"role": "user", "parts": [{"text": TEACH_PROMPT.format(topic=topic)[:1500]}]}],
+        [{"role": "user", "parts": [{"text": TEACH_PROMPT.replace("{topic}", topic)[:1500]}]}],
         max_tokens=400,
         chat_id=chat_id,
     )
@@ -3746,8 +3746,11 @@ async def handle_teach_answer(update: Update, context: ContextTypes.DEFAULT_TYPE
     await typing(context, chat_id)
     try:
         raw = await gemini_generate(
-            [{"role": "user", "parts": [{"text": TEACH_EVAL_PROMPT.format(
-                topic=st["topic"], q=st["q"][:800], a=ans[:800])[:2500]}]}],
+            [{"role": "user", "parts": [{"text": (
+                TEACH_EVAL_PROMPT.replace("{topic}", st["topic"])
+                .replace("{q}", st["q"][:800])
+                .replace("{a}", ans[:800])
+            )[:2500]}]}],
             max_tokens=600,
             chat_id=chat_id,
         )
