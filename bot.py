@@ -544,6 +544,166 @@ def clear_history(chat_id: int) -> None:
         conn.close()
 
 
+CACHE_TTL = int(os.environ.get("CACHE_TTL", str(7 * 86400)))
+CACHE_MIN_LEN = 12
+
+
+def _cache_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS cache ("
+        "k TEXT PRIMARY KEY, v TEXT NOT NULL, ts REAL NOT NULL)"
+    )
+
+
+def _cache_key(chat_id: int, text: str, length_pref: str) -> str:
+    import hashlib
+
+    norm = re.sub(r"\s+", " ", (text or "").strip().lower())
+    return hashlib.sha1(f"{chat_id}|{length_pref}|{norm}".encode("utf-8")).hexdigest()
+
+
+def cache_get(chat_id: int, text: str, length_pref: str):
+    if len(text or "") < CACHE_MIN_LEN:
+        return None
+    conn = _db()
+    try:
+        _cache_db(conn)
+        row = conn.execute(
+            "SELECT v, ts FROM cache WHERE k = ?",
+            (_cache_key(chat_id, text, length_pref),),
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row or time.time() - row[1] > CACHE_TTL:
+        return None
+    return row[0]
+
+
+def cache_put(chat_id: int, text: str, length_pref: str, value: str) -> None:
+    if len(text or "") < CACHE_MIN_LEN or not value:
+        return
+    conn = _db()
+    try:
+        _cache_db(conn)
+        conn.execute(
+            "INSERT INTO cache (k, v, ts) VALUES (?, ?, ?) "
+            "ON CONFLICT(k) DO UPDATE SET v = excluded.v, ts = excluded.ts",
+            (_cache_key(chat_id, text, length_pref), value, time.time()),
+        )
+        conn.execute("DELETE FROM cache WHERE ts < ?", (time.time() - CACHE_TTL,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+MEMORY_LIMIT = int(os.environ.get("MEMORY_LIMIT", "20"))
+MEMORY_KINDS = ("level", "goal", "weakness", "exam_date", "preference")
+
+
+def _mem_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS memory ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, "
+        "kind TEXT NOT NULL, fact TEXT NOT NULL, ts REAL NOT NULL, "
+        "last_used REAL NOT NULL DEFAULT 0)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_user ON memory(user_id, ts DESC)"
+    )
+
+
+def save_memory(user_id: int, kind: str, fact: str) -> None:
+    fact = (fact or "").strip()[:200]
+    if not fact or kind not in MEMORY_KINDS:
+        return
+    conn = _db()
+    try:
+        _mem_db(conn)
+        dup = conn.execute(
+            "SELECT id FROM memory WHERE user_id = ? AND lower(fact) = lower(?)",
+            (user_id, fact),
+        ).fetchone()
+        if dup:
+            conn.execute(
+                "UPDATE memory SET ts = ?, last_used = ? WHERE id = ?",
+                (time.time(), time.time(), dup[0]),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO memory (user_id, kind, fact, ts) VALUES (?, ?, ?, ?)",
+                (user_id, kind, fact, time.time()),
+            )
+            conn.execute(
+                "DELETE FROM memory WHERE user_id = ? AND id NOT IN "
+                "(SELECT id FROM memory WHERE user_id = ? ORDER BY ts DESC LIMIT ?)",
+                (user_id, user_id, MEMORY_LIMIT * 2),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_memory(user_id: int, limit=None) -> list:
+    conn = _db()
+    try:
+        _mem_db(conn)
+        rows = conn.execute(
+            "SELECT kind, fact FROM memory WHERE user_id = ? ORDER BY ts DESC LIMIT ?",
+            (user_id, limit or MEMORY_LIMIT),
+        ).fetchall()
+    finally:
+        conn.close()
+    return rows
+
+
+def memory_block(user_id: int) -> str:
+    rows = get_memory(user_id)
+    if not rows:
+        return ""
+    labels = {
+        "level": "مستوى/مرحلة",
+        "goal": "هدف",
+        "weakness": "نقطة ضعف",
+        "exam_date": "موعد امتحان",
+        "preference": "تفضيل",
+    }
+    lines = ["ما تعرفه عن الطالب (استخدمه بهدوء، لا تذكّره به حرفياً):"]
+    for kind, fact in rows:
+        lines.append(f"- {labels.get(kind, kind)}: {fact}")
+    return "\n".join(lines)
+
+
+MEMORY_EXTRACT_PROMPT = (
+    "من رسالة الطالب التالية، استخرج فقط الحقائق الدائمة المفيدة للتدريس "
+    "(مستواه الدراسي، هدفه، مادة/موضوع ضعيف فيه، موعد امتحان ذكره، تفضيل أسلوب). "
+    'أعد JSON فقط بهذا الشكل: {"facts":[{"kind":"level|goal|weakness|exam_date|preference",'
+    '"fact":"جملة قصيرة بالعربية"}]}. إذا لم يوجد شيء أعد {"facts":[]}. '
+    "لا تخترع، ولا تكرر ما هو واضح من سؤال عابر.\n\nرسالة الطالب:\n"
+)
+
+
+async def _maybe_extract_memory(chat_id: int, user_note: str) -> None:
+    if not user_note or len(user_note) < 12:
+        return
+    if not re.search(r"[\u0600-\u06FF]", user_note):
+        return
+    try:
+        raw = await gemini_generate(
+            [{"role": "user", "parts": [{"text": MEMORY_EXTRACT_PROMPT + user_note[:1500]}]}],
+            max_tokens=300,
+            chat_id=None,
+        )
+        m = re.search(r"\{.*\}", raw or "", re.S)
+        if not m:
+            return
+        data = json.loads(m.group(0))
+        for f in (data.get("facts") or [])[:5]:
+            if isinstance(f, dict):
+                save_memory(chat_id, str(f.get("kind", "")), str(f.get("fact", "")))
+    except Exception:
+        log.debug("memory extract failed", exc_info=True)
+
+
 def touch_user(update: Update) -> None:
     user = update.effective_user
     if user is None:
@@ -1188,6 +1348,10 @@ def _wrong_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE wrongq ADD COLUMN stage INTEGER NOT NULL DEFAULT 1")
     if "due" not in cols:
         conn.execute("ALTER TABLE wrongq ADD COLUMN due REAL NOT NULL DEFAULT 0")
+    if "ease" not in cols:
+        conn.execute("ALTER TABLE wrongq ADD COLUMN ease REAL NOT NULL DEFAULT 2.5")
+    if "interval" not in cols:
+        conn.execute("ALTER TABLE wrongq ADD COLUMN interval REAL NOT NULL DEFAULT 1.0")
 
 
 def save_wrong(user_id: int, topic: str, qs: list) -> None:
@@ -1264,30 +1428,43 @@ def due_wrong(user_id: int, limit: int = 5, any_time: bool = False) -> list:
 
 
 def reschedule_wrong(user_id: int, rids: list, wrong_rids: set) -> None:
-    """1 day, 3 days, 7 days; a miss drops the row back to 1 day."""
-    delays = [86400, 3 * 86400, 7 * 86400]
+    """SM-2 style spacing: 1, 3, 7 days then interval * ease; a miss resets to 1 day."""
     conn = _db()
     try:
         _wrong_db(conn)
         for rid in rids:
             row = conn.execute(
-                "SELECT stage FROM wrongq WHERE id = ? AND user_id = ?", (rid, user_id)
+                "SELECT stage, ease, interval FROM wrongq WHERE id = ? AND user_id = ?",
+                (rid, user_id),
             ).fetchone()
             if not row:
                 continue
             stage = int(row[0] or 1)
+            ease = float(row[1] or 2.5)
+            interval = float(row[2] or 1.0)
             if rid in wrong_rids:
+                ease = max(1.3, ease - 0.20)
+                interval = 1.0
                 stage = 1
             else:
+                if stage == 1:
+                    interval = 3.0
+                elif stage == 2:
+                    interval = 7.0
+                else:
+                    interval = round(interval * ease, 1)
+                ease = min(2.8, ease + 0.10)
                 stage += 1
-            if stage > len(delays):
+            interval = min(interval, 60.0)
+            if stage > 6 and interval >= 60:
                 conn.execute(
                     "DELETE FROM wrongq WHERE id = ? AND user_id = ?", (rid, user_id)
                 )
             else:
                 conn.execute(
-                    "UPDATE wrongq SET stage = ?, due = ? WHERE id = ? AND user_id = ?",
-                    (stage, time.time() + delays[stage - 1], rid, user_id),
+                    "UPDATE wrongq SET stage = ?, ease = ?, interval = ?, due = ? "
+                    "WHERE id = ? AND user_id = ?",
+                    (stage, ease, interval, time.time() + interval * 86400, rid, user_id),
                 )
         conn.commit()
     finally:
@@ -1557,13 +1734,19 @@ async def _gemini_call(
         body["systemInstruction"] = {"parts": [{"text": system}]}
     r = None
     for attempt in range(3):
-        async with httpx.AsyncClient(timeout=180) as client:
-            r = await client.post(
-                url,
-                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
-                json=body,
-            )
-        if r.status_code in (500, 502, 503, 504):
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=15)) as client:
+                r = await client.post(
+                    url,
+                    headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                    json=body,
+                )
+        except (httpx.TimeoutException, httpx.TransportError) as e:
+            if attempt < 2:
+                await asyncio.sleep(2 * (attempt + 1))
+                continue
+            raise GeminiError("انقطعت الاتصال بمزوّد الذكاء الاصطناعي، جرّب مرة ثانية.") from e
+        if r.status_code in (500, 502, 503, 504, 529):
             if attempt < 2:
                 await asyncio.sleep(2 * (attempt + 1))
                 continue
@@ -1751,17 +1934,31 @@ async def vision_reply(chat_id: int, user_parts: list[dict], user_note: str) -> 
 
 
 async def chat_reply(chat_id: int, user_parts: list[dict], user_note: str) -> str:
+    length_pref = get_length_pref(chat_id)
+    text_only = all("text" in p for p in user_parts)
+    if text_only:
+        cached = cache_get(chat_id, user_note, length_pref)
+        if cached:
+            add_history(chat_id, "user", user_note)
+            add_history(chat_id, "model", cached)
+            return cached
     contents = get_history(chat_id) + [{"role": "user", "parts": user_parts}]
     system = SYSTEM_CHAT
-    hint = LENGTH_HINTS.get(get_length_pref(chat_id), "")
+    hint = LENGTH_HINTS.get(length_pref, "")
     if hint:
         system = system + "\n" + hint
     system = system + "\n" + now_note()
+    mem = memory_block(chat_id)
+    if mem:
+        system = system + "\n\n" + mem
     answer = await gemini_generate(
         contents, system=system, max_tokens=2048, chat_id=chat_id
     )
     add_history(chat_id, "user", user_note)
     add_history(chat_id, "model", answer)
+    if text_only:
+        cache_put(chat_id, user_note, length_pref, answer)
+    asyncio.create_task(_maybe_extract_memory(chat_id, user_note))
     return answer
 
 
@@ -1795,6 +1992,9 @@ async def chat_reply_stream(msg, chat_id: int, user_parts: list[dict], user_note
     if hint:
         system = system + "\n" + hint
     system = system + "\n" + now_note()
+    mem = memory_block(chat_id)
+    if mem:
+        system = system + "\n\n" + mem
     body = {
         "contents": contents,
         "generationConfig": {"maxOutputTokens": 2048, "temperature": 0.7},
@@ -1807,6 +2007,7 @@ async def chat_reply_stream(msg, chat_id: int, user_parts: list[dict], user_note
     last = 0.0
     edits = 0
     failed = False
+    completed = False
     try:
         async with httpx.AsyncClient(timeout=180) as client:
             async with client.stream(
@@ -1828,12 +2029,18 @@ async def chat_reply_stream(msg, chat_id: int, user_parts: list[dict], user_note
                         if not line.startswith("data:"):
                             continue
                         payload = line[5:].strip()
-                        if not payload or payload == "[DONE]":
+                        if not payload:
+                            continue
+                        if payload == "[DONE]":
+                            completed = True
                             continue
                         try:
                             chunk = json.loads(payload)
-                            parts = chunk["candidates"][0]["content"]["parts"]
+                            cand = chunk["candidates"][0]
+                            parts = cand["content"]["parts"]
                             piece = "".join(p.get("text", "") for p in parts)
+                            if cand.get("finishReason"):
+                                completed = True
                         except Exception:
                             continue
                         if not piece:
@@ -1852,11 +2059,20 @@ async def chat_reply_stream(msg, chat_id: int, user_parts: list[dict], user_note
                             edits += 1
     except Exception as e:
         log.warning("stream failed: %s", e)
-        if not answer:
-            failed = True
+        failed = True
+
+    if failed or not completed:
+        if live is not None:
+            try:
+                await live.edit_text(_final_clean(answer)[:4000] + "\n\n⏳ أكمل…")
+            except Exception:
+                pass
+        answer_full = await chat_reply(chat_id, user_parts, user_note)
+        await reply_long(msg, answer_full)
+        return
 
     final = _final_clean(answer)
-    if failed or not final:
+    if not final:
         answer = await chat_reply(chat_id, user_parts, user_note)
         await reply_long(msg, answer)
         return
@@ -2885,6 +3101,63 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return await deny(update)
     touch_user(update)
     await update.message.reply_text(HELP_TEXT, reply_markup=SECTION_KB)
+
+
+async def cmd_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    uid = update.effective_user.id
+    rows = get_memory(uid, limit=50)
+    if not rows:
+        await update.message.reply_text(
+            "ما عندي معلومات محفوظة عنك بعد. راح أتعلّم تلقائياً من محادثاتنا.\n"
+            "لإضافة معلومة يدوياً: /remember أنا سنة ثالثة طب"
+        )
+        return
+    labels = {"level": "📚 مستوى", "goal": "🎯 هدف", "weakness": "⚠️ ضعف",
+              "exam_date": "📅 امتحان", "preference": "⭐ تفضيل"}
+    lines = ["🧠 ما أتذكره عنك:"]
+    for kind, fact in rows:
+        lines.append(f"• {labels.get(kind, kind)}: {fact}")
+    lines.append("\nلمسح الكل: /forget")
+    await update.message.reply_text("\n".join(lines)[:3900])
+
+
+async def cmd_remember(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    text = " ".join(context.args).strip()
+    if not text:
+        await update.message.reply_text("اكتب: /remember معلومة قصيرة عنك")
+        return
+    kind = "preference"
+    low = text.lower()
+    if any(k in low for k in ("امتحان", "اختبار", "موعد")):
+        kind = "exam_date"
+    elif any(k in low for k in ("ضعيف", "صعب", "ما افهم", "ما أفهم")):
+        kind = "weakness"
+    elif any(k in low for k in ("سنة", "صف", "مرحلة", "طالب")):
+        kind = "level"
+    elif any(k in low for k in ("اريد", "أريد", "هدف", "أجهز", "أحضر")):
+        kind = "goal"
+    save_memory(update.effective_user.id, kind, text)
+    await update.message.reply_text("✅ حفظتها.")
+
+
+async def cmd_forget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    conn = _db()
+    try:
+        _mem_db(conn)
+        conn.execute("DELETE FROM memory WHERE user_id = ?", (update.effective_user.id,))
+        conn.commit()
+    finally:
+        conn.close()
+    await update.message.reply_text("🧠 مسحت كل ما أتذكره عنك.")
 
 
 async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5004,6 +5277,32 @@ def _wrap_threading(bot) -> None:
         setattr(bot, name, make(orig))
 
 
+async def startup_health_check(app) -> None:
+    if not ADMIN_ID:
+        return
+    conn = _db()
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+        row = conn.execute("SELECT v FROM meta WHERE k = 'heartbeat'").fetchone()
+        prev = float(row[0]) if row else 0.0
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES ('heartbeat', ?)",
+            (str(time.time()),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    gap = time.time() - prev
+    if prev and gap > 90 * 60:
+        try:
+            await app.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=f"⚠️ البوت عاد للعمل بعد توقف {int(gap / 60)} دقيقة.",
+            )
+        except Exception:
+            pass
+
+
 async def _post_init(application: Application) -> None:
     if not WEBHOOK_URL:
         await _health_server()
@@ -5031,6 +5330,8 @@ async def _post_init(application: Application) -> None:
                 BotCommand("pdf", "ملخص PDF"),
                 BotCommand("img", "أنشئ صورة"),
                 BotCommand("style", "أسلوب ومقاس الصور"),
+                BotCommand("memory", "ما أتذكره عنك"),
+                BotCommand("remember", "احفظ معلومة عنك"),
                 BotCommand("nudge", "تذكير المراجعة on/off"),
                 BotCommand("translate", "ترجمة"),
                 BotCommand("remind", "ذكرني"),
@@ -5070,6 +5371,10 @@ async def _post_init(application: Application) -> None:
             log.warning("%s failed", method, exc_info=True)
     asyncio.create_task(_reminder_loop(application))
     asyncio.create_task(review_nudge.loop(application))
+    try:
+        await startup_health_check(application)
+    except Exception:
+        log.warning("health check failed", exc_info=True)
 
 
 async def on_web_app_data(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5113,6 +5418,9 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("memory", cmd_memory))
+    app.add_handler(CommandHandler("remember", cmd_remember))
+    app.add_handler(CommandHandler("forget", cmd_forget))
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("length", cmd_length))
     app.add_handler(CommandHandler("id", cmd_id))
