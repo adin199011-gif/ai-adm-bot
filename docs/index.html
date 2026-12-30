@@ -2,169 +2,138 @@
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>AI ADM — مساعدك للدراسة</title>
-<meta name="theme-color" content="#0f1a17">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>AI ADM</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   :root{
-    --bg:#0f1a17; --card:#172622; --card2:#1d2f2a; --line:#274038;
-    --text:#eaf5f0; --muted:#9db8ad; --accent:#39d98a; --accent2:#2bb673;
+    --bg:#0f1a14; --card:#16241c; --card2:#1b2d22; --line:#24382c;
+    --txt:#e8f1ea; --dim:#8fa79a; --green:#35c878; --green2:#2aa864;
   }
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,Arial,sans-serif;padding:10px 12px 30px}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);
+    font-family:-apple-system,"Segoe UI",Tahoma,"Noto Naskh Arabic",Arial,sans-serif;
+    -webkit-tap-highlight-color:transparent}
+  body{padding-bottom:76px}
+  .wrap{max-width:560px;margin:0 auto;padding:10px 12px 8px}
 
-  .hero{position:relative;border-radius:22px;overflow:hidden;border:1px solid var(--line);box-shadow:0 14px 30px rgba(0,0,0,.4);aspect-ratio:16/9;background:#0b1512}
-  .hero .pic{position:absolute;inset:0;background-image:url('IMG-20261224-WA0008.jpeg');background-size:cover;background-position:center 38%}
-  .hero .veil{position:absolute;inset:0;background:linear-gradient(90deg,rgba(9,20,17,.92) 0%,rgba(9,20,17,.55) 48%,rgba(9,20,17,.1) 100%)}
-  .hero .inner{position:absolute;inset:0;padding:14px 16px;display:flex;flex-direction:column;justify-content:center}
-  .logo{width:44px;height:44px;border-radius:14px;background:linear-gradient(135deg,var(--accent),#12886b);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:15px;color:#06231a;margin-bottom:8px}
-  .hero h1{font-size:20px;margin:0 0 2px}
-  .hero .sub{color:#cfe6dc;font-size:11.5px;line-height:1.45;margin:0;max-width:62%}
+  .hero{position:relative;height:132px;border-radius:16px;overflow:hidden;border:1px solid var(--line);
+    background:#0e1913 url("IMG-20261224-WA0008.jpeg") center/cover no-repeat}
+  .hero:after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,rgba(10,20,15,.15),rgba(10,20,15,.88))}
+  .hero .who{position:absolute;z-index:2;inset-inline-end:12px;bottom:10px;text-align:right}
+  .hero .logo{position:absolute;z-index:2;top:10px;inset-inline-end:12px;width:34px;height:34px;border-radius:10px;
+    background:var(--green);display:flex;align-items:center;justify-content:center;font-weight:800;color:#062312;font-size:13px}
+  .hero .name{font-size:20px;font-weight:800;margin:0}
+  .hero .sub{font-size:11px;color:#cfe6d6;margin:2px 0 0}
 
-  .tabs{display:flex;gap:8px;overflow-x:auto;margin:14px -12px 12px;padding:0 12px 2px;scrollbar-width:none}
-  .tabs::-webkit-scrollbar{display:none}
-  .tab{flex:0 0 auto;background:var(--card2);border:1px solid var(--line);color:var(--muted);border-radius:12px;padding:7px 14px;font-size:13px;font-weight:600;font-family:inherit}
-  .tab.on{background:var(--accent);border-color:var(--accent);color:#06231a}
+  .chips{display:flex;gap:8px;overflow-x:auto;padding:12px 2px 4px;scrollbar-width:none}
+  .chips::-webkit-scrollbar{display:none}
+  .chip{flex:0 0 auto;padding:7px 14px;border-radius:999px;background:var(--card);border:1px solid var(--line);
+    color:var(--txt);font-size:13px;white-space:nowrap}
+  .chip.on{background:var(--green);border-color:var(--green);color:#062312;font-weight:700}
 
-  .pad{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:14px}
-  .pad .top{display:flex;align-items:center;gap:12px}
-  .ic{width:54px;height:54px;border-radius:14px;background:linear-gradient(135deg,var(--accent),#12886b);display:flex;align-items:center;justify-content:center;font-size:26px;flex:0 0 auto}
-  .pad .ttl{font-size:16px;font-weight:800;margin:0 0 3px}
-  .pad .txt{color:var(--muted);font-size:12px;line-height:1.55;margin:0}
+  .resume{display:block;margin:12px 0 0;padding:13px;border-radius:14px;background:var(--green2);color:#fff;
+    text-align:center;font-size:14px;font-weight:700;text-decoration:none}
 
-  .bar{display:flex;align-items:center;justify-content:center;gap:8px;background:var(--accent);color:#06231a;border-radius:14px;padding:13px;font-weight:800;font-size:14px;margin-top:12px;border:0;width:100%;font-family:inherit}
-  .big{background:var(--card2);border:1px solid var(--line);border-radius:18px;padding:18px 12px;text-align:center;margin-top:12px;color:var(--text);width:100%;font-family:inherit}
-  .big .cir{width:54px;height:54px;border-radius:50%;background:var(--accent);display:flex;align-items:center;justify-content:center;margin:0 auto 8px;font-size:24px;color:#06231a}
-  .big .b1{font-weight:800;font-size:15px}
-  .big .b2{color:var(--muted);font-size:12px;margin-top:3px;line-height:1.5}
+  .newcard{display:block;margin:14px 0 0;padding:22px 16px 16px;border-radius:20px;text-align:center;
+    background:linear-gradient(180deg,#2fbd72,#239157);color:#fff;text-decoration:none}
+  .newcard .ic{width:56px;height:56px;margin:0 auto 12px;border-radius:50%;background:rgba(255,255,255,.22);
+    display:flex;align-items:center;justify-content:center;font-size:28px}
+  .newcard b{display:block;font-size:17px}
+  .newcard span{display:block;font-size:12px;opacity:.9;margin-top:4px}
 
-  .quick{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
-  .quick button{background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:12px 10px;color:var(--text);font-size:13px;font-weight:600;font-family:inherit}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+  .tile{display:block;padding:14px 12px;border-radius:16px;background:var(--card);border:1px solid var(--line);
+    color:var(--txt);text-decoration:none;font-size:13px;font-weight:600}
+  .tile i{display:block;font-style:normal;font-size:20px;margin-bottom:6px}
 
-  h2{font-size:15px;margin:20px 0 10px;color:var(--accent)}
-  .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-  .feat{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px}
-  .feat .t{font-weight:700;font-size:13.5px;margin-bottom:4px}
-  .feat .d{color:var(--muted);font-size:12px;line-height:1.55}
-  .row{display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:10px 12px;margin-bottom:8px}
-  .row .cmd{font-family:ui-monospace,Menlo,Consolas,monospace;color:var(--accent);font-size:12.5px;direction:ltr;unicode-bidi:embed}
-  .row .what{font-size:12px;color:var(--muted);text-align:left;flex:1}
-  footer{margin-top:24px;text-align:center;color:var(--muted);font-size:12px}
-  .hide{display:none}
+  .sec{margin:18px 2px 0;font-size:12px;color:var(--dim)}
+
+  .tabbar{position:fixed;inset-inline:0;bottom:0;display:flex;justify-content:space-around;
+    background:var(--card);border-top:1px solid var(--line);padding:8px 6px 10px}
+  .tabbar button{background:none;border:0;color:var(--txt);font-size:12px;padding:6px 10px;border-radius:10px}
+  .tabbar button.on{background:var(--green);color:#062312;font-weight:700}
 </style>
 </head>
 <body>
-
-<div class="hero">
-  <div class="pic"></div>
-  <div class="veil"></div>
-  <div class="inner">
+<div class="wrap">
+  <div class="hero">
     <div class="logo">ADM</div>
-    <h1>AI ADM</h1>
-    <p class="sub">مساعدك الدراسي على تلغرام — شرح، ملخصات، اختبارات، صور وتذكيرات</p>
-  </div>
-</div>
-
-<div class="tabs" id="tabs">
-  <button class="tab on" data-f="all">الكل</button>
-  <button class="tab" data-f="chat">محادثة</button>
-  <button class="tab" data-f="quiz">اختبارات</button>
-  <button class="tab" data-f="files">ملفات</button>
-  <button class="tab" data-f="media">صور وصوت</button>
-  <button class="tab" data-f="plan">تذكيرات وتخطيط</button>
-  <button class="tab" data-f="cmds">الأوامر</button>
-</div>
-
-<div class="pad" data-c="all chat quiz files plan">
-  <div class="top">
-    <div class="ic">💬</div>
-    <div>
-      <p class="ttl">ابدأ موضوعاً جديداً</p>
-      <p class="txt">اكتب سؤالك أو شرحك المطلوب، والبوت يجيبك بأسلوب مبسط.</p>
+    <div class="who">
+      <p class="name">AI ADM</p>
+      <p class="sub">مساعدك الدراسي على تلغرام — شرح، ملخصات، اختبارات، صور وتذكيرات</p>
     </div>
   </div>
-  <button class="bar" onclick="openBot()">▶ افترح موضوعاً جديداً</button>
+
+  <div class="chips" id="chips">
+    <button class="chip on" data-tab="all">الكل</button>
+    <button class="chip" data-tab="quiz">اختبارات</button>
+    <button class="chip" data-tab="files">ملفات</button>
+    <button class="chip" data-tab="sum">شرح وتلخيص</button>
+    <button class="chip" data-tab="img">صور</button>
+    <button class="chip" data-tab="plan">تخطيط</button>
+  </div>
+
+  <a class="resume" id="resume" href="https://t.me/DR_ADM_Bot">مواصلة الموضوع السابق</a>
+
+  <a class="newcard" href="https://t.me/DR_ADM_Bot">
+    <div class="ic">💬</div>
+    <b>موضوع جديد</b>
+    <span>اكتب أي رسالة لإنشاء موضوع جديد</span>
+  </a>
+
+  <div class="sec">مواضيع سريعة</div>
+  <div class="grid" id="tiles">
+    <a class="tile" data-tab="quiz" href="https://t.me/DR_ADM_Bot?start=quiz"><i>🎯</i>اختبار سريع MCQ</a>
+    <a class="tile" data-tab="quiz" href="https://t.me/DR_ADM_Bot?start=exam"><i>📝</i>امتحان تجريبي</a>
+    <a class="tile" data-tab="quiz" href="https://t.me/DR_ADM_Bot?start=review"><i>🔁</i>مراجعة أخطائي</a>
+    <a class="tile" data-tab="files" href="https://t.me/DR_ADM_Bot?start=file"><i>📄</i>ملخص Word</a>
+    <a class="tile" data-tab="files" href="https://t.me/DR_ADM_Bot?start=pdf"><i>📕</i>ملخص PDF</a>
+    <a class="tile" data-tab="sum" href="https://t.me/DR_ADM_Bot?start=help"><i>📚</i>شرح وتلخيص</a>
+    <a class="tile" data-tab="img" href="https://t.me/DR_ADM_Bot?start=help"><i>🎨</i>أنشئ صورة</a>
+    <a class="tile" data-tab="plan" href="https://t.me/DR_ADM_Bot?start=plan"><i>🗓️</i>خطة مراجعة</a>
+    <a class="tile" data-tab="plan" href="https://t.me/DR_ADM_Bot?start=flashcards"><i>🃏</i>بطاقات مراجعة</a>
+    <a class="tile" data-tab="plan" href="https://t.me/DR_ADM_Bot?start=help"><i>⏰</i>تذكيراتي</a>
+  </div>
+
+  <div class="sec">أوامر سريعة</div>
+  <div class="grid">
+    <a class="tile" data-tab="all" href="https://t.me/DR_ADM_Bot?start=help"><i>❓</i>المساعدة</a>
+    <a class="tile" data-tab="all" href="https://t.me/DR_ADM_Bot?start=help"><i>📱</i>الأوامر كلها</a>
+  </div>
 </div>
 
-<button class="big" onclick="openBot()" data-c="all chat">
-  <div class="cir">💬</div>
-  <div class="b1">موضوع جديد</div>
-  <div class="b2">اكتب أي سؤال أو موضوع جديد</div>
-</button>
-
-<div class="quick" data-c="all quiz plan">
-  <button onclick="send('quiz')" data-c="all quiz">🎯 اختبار سريع</button>
-  <button onclick="send('review')" data-c="all quiz">🔁 مراجعة أخطائي</button>
-  <button onclick="send('plan')" data-c="all plan">🗓️ خطة مراجعة</button>
-  <button onclick="send('flashcards')" data-c="all quiz">🃏 بطاقات</button>
-  <button onclick="send('exam')" data-c="all quiz">📝 امتحان</button>
-  <button onclick="send('help')" data-c="all cmds">❓ كل الأوامر</button>
+<div class="tabbar" id="tabbar">
+  <button class="on" data-tab="all">الكل</button>
+  <button data-tab="quiz">اختبارات</button>
+  <button data-tab="files">ملفات</button>
+  <button data-tab="plan">تخطيط</button>
 </div>
-
-<h2 data-c="all files chat media plan quiz">شنو يكدر يسوي؟</h2>
-<div class="grid">
-  <div class="feat" data-c="all chat"><div class="t">💬 محادثة وشرح</div><div class="d">يسأل بلسانك يشرح بلغة بسيطة خطوة بخطوة</div></div>
-  <div class="feat" data-c="all files"><div class="t">📄 ملفات وملخصات</div><div class="d">أرسل ملف PDF أو Word ويكون منه ملخص وأسئلة</div></div>
-  <div class="feat" data-c="all quiz"><div class="t">🎯 اختبارات</div><div class="d">اختيار من متعدد تفاعلي بالأزرار مع النتيجة</div></div>
-  <div class="feat" data-c="all quiz"><div class="t">🔁 مراجعة الأخطاء</div><div class="d">يحفظ غلطاتك ويرجّعها بتكرار متباعد 1-3-7</div></div>
-  <div class="feat" data-c="all media"><div class="t">🖼️ صور</div><div class="d">توليد صور من وصفك بـ /img</div></div>
-  <div class="feat" data-c="all media"><div class="t">🎙️ صوت وترجمة</div><div class="d">يفرّغ رسائلك الصوتية ويترجم</div></div>
-  <div class="feat" data-c="all plan"><div class="t">⏰ تذكيرات</div><div class="d">«ذكرني بعد ساعة أراجع الفصل» بلسان طبيعي</div></div>
-  <div class="feat" data-c="all files plan"><div class="t">📚 ملفات جاهزة</div><div class="d">Word و PDF بجداول وألوان</div></div>
-</div>
-
-<h2 data-c="all cmds">أهم الأوامر</h2>
-<div data-c="all cmds">
-  <div class="row"><span class="cmd">/quiz الموضوع</span><span class="what">اختبار من 5 أسئلة تفاعلي</span></div>
-  <div class="row"><span class="cmd">/exam الموضوع</span><span class="what">امتحان 25+ سؤال</span></div>
-  <div class="row"><span class="cmd">/review 10</span><span class="what">مراجعة أخطائك المحفوظة</span></div>
-  <div class="row"><span class="cmd">/explain موضوع</span><span class="what">شرح مبسط من الصفر</span></div>
-  <div class="row"><span class="cmd">/sum</span><span class="what">تلخيص نص أو رسالة مردود عليها</span></div>
-  <div class="row"><span class="cmd">/file ملخص …</span><span class="what">ملف Word جاهز</span></div>
-  <div class="row"><span class="cmd">/pdf ملخص …</span><span class="what">ملف PDF منسق</span></div>
-  <div class="row"><span class="cmd">/img وصف</span><span class="what">توليد صورة</span></div>
-  <div class="row"><span class="cmd">/plan</span><span class="what">خطة مراجعة</span></div>
-  <div class="row"><span class="cmd">/flashcards</span><span class="what">بطاقات حفظ</span></div>
-  <div class="row"><span class="cmd">/remind 30m نص</span><span class="what">أو «ذكرني بعد ساعة …»</span></div>
-  <div class="row"><span class="cmd">/length short</span><span class="what">طول الرد: قصير / عادي / مفصل</span></div>
-  <div class="row"><span class="cmd">/model</span><span class="what">اختيار النموذج</span></div>
-  <div class="row"><span class="cmd">/progress</span><span class="what">تقدمك وإحصائياتك</span></div>
-  <div class="row"><span class="cmd">/translate en نص</span><span class="what">ترجمة</span></div>
-  <div class="row"><span class="cmd">/new</span><span class="what">محادثة جديدة</span></div>
-</div>
-
-<button class="btn ghost" style="display:block;width:100%;border:1px solid var(--line);background:transparent;color:var(--text);border-radius:14px;padding:12px;font-family:inherit;font-weight:700;margin-top:14px" onclick="shareBot()">شارك البوت</button>
-
-<footer>AI ADM — من صنع 𝑃𝐻.𝑨𝑯𝑴𝑬𝑫 𝑱.𝑯.</footer>
 
 <script>
-  var TG_LINK = "https://t.me/DR_ADM_Bot";
-  var tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
-  if (tg) { try { tg.ready(); tg.expand(); } catch(e){} }
-  function send(cmd){
-    var link = TG_LINK + "?start=" + encodeURIComponent(cmd);
-    if (tg && tg.openTelegramLink) { try { tg.openTelegramLink(link); return; } catch(e){} }
-    window.location.href = link;
-  }
-  function openBot(){ window.location.href = TG_LINK; }
-  function shareBot(){
-    if (navigator.share) { navigator.share({title:"AI ADM", url:TG_LINK}); }
-    else { window.open("https://t.me/share/url?url=" + encodeURIComponent(TG_LINK), "_blank"); }
-  }
-  var tabs = document.querySelectorAll('#tabs .tab');
-  tabs.forEach(function(t){
-    t.onclick = function(){
-      tabs.forEach(function(x){ x.classList.remove('on'); });
-      t.classList.add('on');
-      var f = t.getAttribute('data-f');
-      document.querySelectorAll('[data-c]').forEach(function(el){
-        var list = (el.getAttribute('data-c') || '').split(' ');
-        if (f === 'all' || list.indexOf(f) !== -1) el.classList.remove('hide');
-        else el.classList.add('hide');
+  (function(){
+    try { var tg = window.Telegram && window.Telegram.WebApp; if (tg) { tg.ready(); tg.expand(); } } catch(e){}
+    var last = localStorage.getItem("adm_last") || "";
+    var r = document.getElementById("resume");
+    if (last) r.href = "https://t.me/DR_ADM_Bot?start=" + encodeURIComponent(last);
+
+    document.querySelectorAll('a[href*="start="]').forEach(function(a){
+      a.addEventListener("click", function(){
+        try { localStorage.setItem("adm_last", a.href.split("start=")[1]); } catch(e){}
       });
-    };
-  });
+    });
+
+    function setTab(tab){
+      document.querySelectorAll(".chip").forEach(function(c){ c.classList.toggle("on", c.dataset.tab === tab); });
+      document.querySelectorAll("#tabbar button").forEach(function(c){ c.classList.toggle("on", c.dataset.tab === tab); });
+      document.querySelectorAll("#tiles .tile").forEach(function(t){
+        t.style.display = (tab === "all" || t.dataset.tab === tab) ? "" : "none";
+      });
+    }
+    document.querySelectorAll(".chip, #tabbar button").forEach(function(c){
+      c.addEventListener("click", function(){ setTab(c.dataset.tab); });
+    });
+  })();
 </script>
 </body>
 </html>
