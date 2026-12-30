@@ -55,7 +55,7 @@ def _ar_shape(s: str) -> str:
 def render_text_png(data: dict) -> bytes:
     import bot
 
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw, ImageFont, features
 
     title = str(data.get("title") or "").strip()
     lines = [str(x).strip() for x in (data.get("lines") or []) if str(x).strip()]
@@ -64,14 +64,28 @@ def render_text_png(data: dict) -> bytes:
     if not lines:
         raise ValueError("empty text")
 
+    # raqm shapes Arabic itself and keeps the harakat in place
+    raqm = features.check("raqm")
+    engine = ImageFont.Layout.RAQM if raqm else ImageFont.Layout.BASIC
+
     def _font(path, size):
         try:
             try:
-                return ImageFont.truetype(path, size, layout_engine=ImageFont.Layout.BASIC)
+                return ImageFont.truetype(path, size, layout_engine=engine)
             except Exception:
                 return ImageFont.truetype(path, size)
         except Exception:
             return ImageFont.load_default()
+
+    def put(y_mid, s, font, color):
+        extra = {"direction": "rtl", "language": "ar"} if raqm else {}
+        shaped = s if raqm else _ar_shape(s)
+        size = font.size
+        # shrink a long line until it fits inside the frame
+        while size > 24 and d.textlength(shaped, font=font, **extra) > W - 150:
+            size -= 2
+            font = font.font_variant(size=size)
+        d.text((W // 2, y_mid), shaped, font=font, fill=color, anchor="mm", **extra)
 
     f_title = _font(bot.PDF_BOLD_PATH, 72)
     f_line = _font(bot.PDF_FONT_PATH, 50)
@@ -95,23 +109,23 @@ def render_text_png(data: dict) -> bytes:
 
     y = 80
     if title:
-        d.text((W // 2, y + 44), _ar_shape(title), font=f_title, fill=green, anchor="mm")
+        put(y + 44, title, f_title, green)
         y += 108
         d.line([(W // 2 - 150, y), (W // 2 + 150, y)], fill=gold, width=3)
         d.ellipse([W // 2 - 9, y - 9, W // 2 + 9, y + 9], fill=gold)
         y += 42
 
     for ln in lines:
-        d.text((W // 2, y + line_h // 3), _ar_shape(ln), font=f_line, fill=ink, anchor="mm")
+        put(y + line_h // 3, ln, f_line, ink)
         y += line_h
 
     if source:
         y += 18
-        d.text((W // 2, y + 24), _ar_shape(source), font=f_small, fill=gold, anchor="mm")
+        put(y + 24, source, f_small, gold)
         y += 54
     if footer:
         y += 20
-        d.text((W // 2, y + 24), _ar_shape(footer), font=f_small, fill=green, anchor="mm")
+        put(y + 24, footer, f_small, green)
 
     buf = io.BytesIO()
     img.save(buf, "PNG")
