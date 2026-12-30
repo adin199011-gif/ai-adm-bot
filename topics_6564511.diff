@@ -1,0 +1,105 @@
+--- a/bot.py
++++ b/bot.py
+@@ -8,6 +8,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import contextvars
+ import base64
+ import io
+ import ipaddress
+@@ -37,6 +38,7 @@
+ from telegram.constants import ChatAction
+ from telegram.ext import (
+     Application,
++    TypeHandler,
+     BaseUpdateProcessor,
+     CallbackQueryHandler,
+     CommandHandler,
+@@ -4801,6 +4803,54 @@
+ WEBAPP_URL = "https://adin199011-gif.github.io/ai-adm-bot/"
+ 
+ 
++_THREAD: contextvars.ContextVar = contextvars.ContextVar("adm_thread", default=None)
++
++
++async def _capture_thread(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
++    try:
++        m = update.effective_message
++        tid = getattr(m, "message_thread_id", None) if m else None
++        if tid and getattr(m, "is_topic_message", False):
++            _THREAD.set(tid)
++        else:
++            _THREAD.set(None)
++    except Exception:
++        _THREAD.set(None)
++
++
++def _wrap_threading(bot) -> None:
++    import inspect
++
++    for name in (
++        "send_message",
++        "send_photo",
++        "send_document",
++        "send_voice",
++        "send_video",
++        "send_audio",
++        "send_animation",
++        "send_poll",
++    ):
++        orig = getattr(bot, name, None)
++        if orig is None:
++            continue
++        try:
++            if "message_thread_id" not in inspect.signature(orig).parameters:
++                continue
++        except Exception:
++            continue
++
++        def make(o):
++            async def wrapped(*args, **kwargs):
++                if kwargs.get("message_thread_id") is None and _THREAD.get() is not None:
++                    kwargs["message_thread_id"] = _THREAD.get()
++                return await o(*args, **kwargs)
++
++            return wrapped
++
++        setattr(bot, name, make(orig))
++
++
+ async def _post_init(application: Application) -> None:
+     if not WEBHOOK_URL:
+         await _health_server()
+@@ -4840,6 +4890,18 @@
+         )
+     except Exception:
+         log.warning("set commands failed", exc_info=True)
++    try:
++        async with httpx.AsyncClient(timeout=20) as client:
++            await client.post(
++                f"https://api.telegram.org/bot{BOT_TOKEN}/setMySettings",
++                json={
++                    "has_topics_enabled": True,
++                    "allows_users_to_create_topics": True,
++                    "has_topic_sidebar": True,
++                },
++            )
++    except Exception:
++        log.warning("set topics failed", exc_info=True)
+     asyncio.create_task(_reminder_loop(application))
+ 
+ 
+@@ -4872,7 +4934,12 @@
+     if not GEMINI_API_KEY:
+         raise SystemExit("GEMINI_API_KEY is not set")
+     app = Application.builder().token(BOT_TOKEN).post_init(_post_init).concurrent_updates(PerChatProcessor()).build()
++    try:
++        _wrap_threading(app.bot)
++    except Exception:
++        log.warning("wrap threading failed", exc_info=True)
+     app.add_error_handler(on_error)
++    app.add_handler(TypeHandler(Update, _capture_thread), group=-10)
+     app.add_handler(CallbackQueryHandler(on_callback))
+     app.add_handler(CommandHandler("start", cmd_start))
+     app.add_handler(CommandHandler("help", cmd_help))
