@@ -2002,10 +2002,15 @@ async def to_english(text: str) -> str:
         out = await asyncio.wait_for(
             gemini_generate(
                 [{"role": "user", "parts": [{"text":
-                    "Rewrite this image request (Arabic, possibly Iraqi dialect) as one English "
-                    "prompt for an image generator. Keep the requested subject first and do not "
-                    "add other main subjects. Add a little lighting and style detail. "
-                    "Return only the prompt.\n\n" + text[:1500]}]}],
+                    "You are an expert at writing prompts for image generators. Rewrite this "
+                    "image request (Arabic, possibly Iraqi dialect) as ONE rich English prompt "
+                    "for a single image: the requested subject first, then concrete visual "
+                    "detail (shape, clothing, setting, background, lighting, colors, camera "
+                    "angle, style such as photo or illustration, mood). Do not add other main "
+                    "subjects and do not change what was asked. If the request mentions a "
+                    "famous brand, character or public figure, describe it visually instead "
+                    "of naming it. Write no Arabic letters. Return only the prompt, about "
+                    "50-70 words.\n\n" + text[:1500]}]}],
                 max_tokens=1000,
             ),
             timeout=30,
@@ -2033,7 +2038,7 @@ async def to_english(text: str) -> str:
 async def make_image(prompt: str) -> bytes:
     prompt = await to_english(prompt)
     if "highly detailed" not in prompt:
-        prompt += ", highly detailed, sharp focus, clean composition"
+        prompt += ", highly detailed, sharp focus, clean composition, best quality"
     providers = []
     if CF_ACCOUNT_ID and CF_API_TOKEN:
         providers.append(("cloudflare", cf_image))
