@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
 
 log = logging.getLogger("ai-adm")
 
@@ -16,15 +17,18 @@ TEXT_CARD_PROMPT = (
     "footer سطر ختامي قصير أو فارغ. إذا الطلب مو نص عربي أعد {} فقط.\n\n"
 )
 
-CARD_WORDS = (
-    "سورة", "القرآن", "قرآن", "آية", "اية", "آيات", "ايات", "دعاء", "أدعية", "ادعية",
-    "أذكار", "اذكار", "حديث", "شعر", "قصيدة", "بيت", "حكمة", "مخطوطة", "خط عربي", "نص",
+# whole words only: "بيت" (house) and "نص" (half) must not count
+CARD_RE = re.compile(
+    r"(?<![\u0621-\u064A])[وب]?(?:ال)?"
+    r"(?:سورة|قرآن|القرآن|آية|اية|آيات|ايات|دعاء|أدعية|ادعية|أذكار|اذكار|قصيدة|"
+    r"أبيات|ابيات|بيت شعر|حكمة|مخطوطة|خط عربي|نص مكتوب|حديث شريف|حديث نبوي|الحديث النبوي)"
+    r"(?![\u0621-\u064A])"
+    r"|^\s*(?:حديث|شعر)(?![\u0621-\u064A])"
 )
 
 
 def looks_like_text_card(text: str) -> bool:
-    t = text or ""
-    return any(k in t for k in CARD_WORDS)
+    return bool(CARD_RE.search(text or ""))
 
 
 def _extract_json(text: str):

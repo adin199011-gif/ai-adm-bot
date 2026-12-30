@@ -50,7 +50,7 @@ def _extract_json(text: str):
 def render_table_png(data: dict) -> bytes:
     import bot
 
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw, ImageFont, features
 
     title = str(data.get("title") or "").strip()
     subtitle = str(data.get("subtitle") or "").strip()
@@ -65,10 +65,18 @@ def render_table_png(data: dict) -> bytes:
     if ncol == 0:
         raise ValueError("empty table")
 
+    # raqm shapes Arabic itself and keeps the harakat in place
+    raqm = features.check("raqm")
+    engine = ImageFont.Layout.RAQM if raqm else ImageFont.Layout.BASIC
+    extra = {"direction": "rtl", "language": "ar"} if raqm else {}
+
+    def shape(s):
+        return s if raqm else _ar_shape(s)
+
     def _font(path, size):
         try:
             try:
-                return ImageFont.truetype(path, size, layout_engine=ImageFont.Layout.BASIC)
+                return ImageFont.truetype(path, size, layout_engine=engine)
             except Exception:
                 return ImageFont.truetype(path, size)
         except Exception:
@@ -84,9 +92,57 @@ def render_table_png(data: dict) -> bytes:
     margin = 70
     head_h = 108
     row_h = 102
+    line_h = 58
     gap = 14
+    table_w = W - 2 * margin
+
+    weights = []
+    for cidx in range(ncol):
+        vals = []
+        if cidx < len(headers):
+            vals.append(headers[cidx])
+        for r in rows:
+            if cidx < len(r):
+                vals.append(r[cidx])
+        longest = max([len(v) for v in vals] or [4])
+        weights.append(max(3, min(14, longest)))
+
+    total_w = sum(weights)
+    col_ws = [table_w * w / total_w for w in weights]
+    measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+
+    def width(s, font):
+        return measure.textlength(shape(s), font=font, **extra)
+
+    def fit(s, font, limit=W - 100):
+        size = font.size
+        while size > 24 and width(s, font) > limit:
+            size -= 2
+            font = font.font_variant(size=size)
+        return font
+
+    def wrap(s, font, limit):
+        lines, cur = [], ""
+        for word in s.split():
+            trial = f"{cur} {word}".strip()
+            if cur and width(trial, font) > limit:
+                lines.append(cur)
+                cur = word
+            else:
+                cur = trial
+        return lines + [cur] if cur else lines or [""]
+
+    def layout(vals, font, min_h):
+        cells = [
+            wrap(vals[i] if i < len(vals) else "", font, col_ws[i] - 24) for i in range(ncol)
+        ]
+        return cells, max(min_h, max(len(c) for c in cells) * line_h + 40)
+
+    head_cells, head_h = layout(headers, f_head, head_h) if headers else ([], 0)
+    laid = [layout(r, f_cell, row_h) for r in rows]
+
     top = margin + 40 + (120 if title else 20) + (76 if subtitle else 16) + 40
-    table_h = (head_h + gap if headers else 0) + len(rows) * (row_h + gap) - gap
+    table_h = (head_h + gap if headers else 0) + sum(h + gap for _, h in laid) - gap
     H = top + max(table_h, 0) + (150 if footer else 70) + margin
 
     bg = (250, 248, 240)
@@ -109,28 +165,15 @@ def render_table_png(data: dict) -> bytes:
 
     y = margin + 40
     if title:
-        d.text((W // 2, y + 58), _ar_shape(title), font=f_title, fill=sage_dark, anchor="mm")
+        d.text((W // 2, y + 58), shape(title), font=fit(title, f_title), fill=sage_dark, anchor="mm", **extra)
         y += 120
     if subtitle:
-        d.text((W // 2, y + 36), _ar_shape(subtitle), font=f_sub, fill=(170, 132, 84), anchor="mm")
+        d.text((W // 2, y + 36), shape(subtitle), font=fit(subtitle, f_sub), fill=(170, 132, 84), anchor="mm", **extra)
         y += 76
     y += 40
 
     table_w = W - 2 * margin
 
-    weights = []
-    for cidx in range(ncol):
-        vals = []
-        if cidx < len(headers):
-            vals.append(headers[cidx])
-        for r in rows:
-            if cidx < len(r):
-                vals.append(r[cidx])
-        longest = max([len(v) for v in vals] or [4])
-        weights.append(max(3, min(14, longest)))
-
-    total_w = sum(weights)
-    col_ws = [table_w * w / total_w for w in weights]
     col_right = []
     acc = margin + table_w
     for cidx in range(ncol):
@@ -148,29 +191,34 @@ def render_table_png(data: dict) -> bytes:
             outline=(140, 172, 155) if not is_head else fill,
             width=2,
         )
+        font = f_head if is_head else f_cell
         for cidx in range(ncol):
-            v = vals[cidx] if cidx < len(vals) else ""
+            lines = vals[cidx]
             x0, x1 = col_bounds(cidx)
-            d.text(
-                ((x0 + x1) / 2, yy + hh / 2),
-                _ar_shape(v),
-                font=f_head if is_head else f_cell,
-                fill=(255, 255, 255) if is_head else (30, 44, 38),
-                anchor="mm",
-            )
+            first = yy + hh / 2 - (len(lines) - 1) * line_h / 2
+            for n, line in enumerate(lines):
+                d.text(
+                    ((x0 + x1) / 2, first + n * line_h),
+                    shape(line),
+                    font=fit(line, font, col_ws[cidx] - 16),
+                    fill=(255, 255, 255) if is_head else (30, 44, 38),
+                    anchor="mm",
+                    **extra,
+                )
 
     yy = y
     if headers:
-        draw_strip(headers, yy, head_h, True, sage)
+        draw_strip(head_cells, yy, head_h, True, sage)
         yy += head_h + gap
-    for i, r in enumerate(rows):
-        draw_strip(r, yy, row_h, False, (255, 255, 255) if i % 2 == 0 else (228, 240, 233))
-        yy += row_h + gap
+    for i, (cells, hh) in enumerate(laid):
+        draw_strip(cells, yy, hh, False, (255, 255, 255) if i % 2 == 0 else (228, 240, 233))
+        yy += hh + gap
 
     if footer:
         fy = yy + 55
-        fw = d.textlength(_ar_shape(footer), font=f_foot)
-        d.text((W // 2, fy), _ar_shape(footer), font=f_foot, fill=sage_dark, anchor="mm")
+        foot_font = fit(footer, f_foot, W - 220)
+        fw = width(footer, foot_font)
+        d.text((W // 2, fy), shape(footer), font=foot_font, fill=sage_dark, anchor="mm", **extra)
         for sx in (-1, 1):
             ex = W // 2 + sx * (fw / 2 + 34)
             d.ellipse([ex - 7, fy - 7, ex + 7, fy + 7], fill=(170, 132, 84))

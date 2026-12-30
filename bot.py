@@ -19,6 +19,7 @@ import re
 import socket
 import sqlite3
 import tempfile
+import sys
 import time
 import urllib.parse
 from datetime import datetime
@@ -26,6 +27,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import httpx
+import image_studio
+import review_nudge
 import table_image
 import text_image
 from deep_translator import GoogleTranslator
@@ -1936,7 +1939,7 @@ async def cf_image(prompt: str) -> bytes:
         r = await client.post(
             url,
             headers={"Authorization": "Bearer " + CF_API_TOKEN},
-            json={"prompt": prompt},
+            json={"prompt": prompt[:2048], **({"steps": 6} if "flux-1-schnell" in CF_IMAGE_MODEL else {})},
         )
     if r.status_code != 200:
         raise GeminiError(f"Cloudflare ({r.status_code}): {r.text[:200]}")
@@ -3745,12 +3748,7 @@ async def cmd_img(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text("اكتب وصف الصورة بعد الأمر، مثل: /img خلية نبات")
         return
     await typing(context, msg.chat_id)
-    try:
-        data = await make_image(prompt)
-        await msg.reply_photo(photo=data, caption=f"🎨 {prompt}")
-    except Exception as e:
-        record_error("img", str(e))
-        await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
+    await image_studio.send_image(msg, update.effective_user.id, prompt)
 
 
 async def improve_photo(
@@ -4075,14 +4073,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 add_history(msg.chat_id, "user", text[:2000])
                 add_history(msg.chat_id, "model", "[صورة نص مرسوم]")
                 return
-        try:
-            data = await make_image(prompt)
-            await msg.reply_photo(photo=data, caption=f"🎨 {prompt[:200]}")
+        if await image_studio.send_image(msg, update.effective_user.id, prompt):
             add_history(msg.chat_id, "user", text[:2000])
             add_history(msg.chat_id, "model", "[صورة مولّدة]")
-        except Exception as e:
-            record_error("img-chat", str(e))
-            await msg.reply_text(f"ما كدرت أولّد الصورة: {e}")
         return
     if (
         len(text) < 300
@@ -5037,6 +5030,8 @@ async def _post_init(application: Application) -> None:
                 BotCommand("file", "ملخص Word"),
                 BotCommand("pdf", "ملخص PDF"),
                 BotCommand("img", "أنشئ صورة"),
+                BotCommand("style", "أسلوب ومقاس الصور"),
+                BotCommand("nudge", "تذكير المراجعة on/off"),
                 BotCommand("translate", "ترجمة"),
                 BotCommand("remind", "ذكرني"),
                 BotCommand("reminders", "تذكيراتي"),
@@ -5074,6 +5069,7 @@ async def _post_init(application: Application) -> None:
         except Exception:
             log.warning("%s failed", method, exc_info=True)
     asyncio.create_task(_reminder_loop(application))
+    asyncio.create_task(review_nudge.loop(application))
 
 
 async def on_web_app_data(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5111,6 +5107,9 @@ def main() -> None:
         log.warning("wrap threading failed", exc_info=True)
     app.add_error_handler(on_error)
     app.add_handler(TypeHandler(Update, _capture_thread), group=-10)
+    this = sys.modules[__name__]
+    image_studio.register(app, this)  # must come before the catch-all on_callback
+    review_nudge.register(app, this)
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
