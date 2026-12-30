@@ -1,0 +1,45 @@
+--- a/bot.py
++++ b/bot.py
+@@ -26,6 +26,7 @@
+ import httpx
+ from deep_translator import GoogleTranslator
+ from telegram import (
++    BotCommand,
+     InlineKeyboardButton,
+     InlineKeyboardMarkup,
+     MenuButtonWebApp,
+@@ -4811,6 +4812,34 @@
+         )
+     except Exception:
+         log.warning("set menu button failed", exc_info=True)
++    try:
++        await application.bot.set_my_commands(
++            [
++                BotCommand("start", "ابدأ — الأقسام"),
++                BotCommand("help", "المساعدة"),
++                BotCommand("quiz", "اختبار سريع MCQ"),
++                BotCommand("exam", "امتحان تجريبي"),
++                BotCommand("review", "راجع أخطاءك"),
++                BotCommand("plan", "خطة مراجعة"),
++                BotCommand("flashcards", "بطاقات مراجعة"),
++                BotCommand("explain", "شرح موضوع"),
++                BotCommand("sum", "تلخيص نص أو ملف"),
++                BotCommand("file", "ملخص Word"),
++                BotCommand("pdf", "ملخص PDF"),
++                BotCommand("img", "أنشئ صورة"),
++                BotCommand("translate", "ترجمة"),
++                BotCommand("remind", "ذكرني"),
++                BotCommand("reminders", "تذكيراتي"),
++                BotCommand("note", "احفظ ملخص"),
++                BotCommand("notes", "ملخصاتي"),
++                BotCommand("progress", "تقدمي"),
++                BotCommand("length", "طول الرد"),
++                BotCommand("model", "النموذج"),
++                BotCommand("new", "محادثة جديدة"),
++            ]
++        )
++    except Exception:
++        log.warning("set commands failed", exc_info=True)
+     asyncio.create_task(_reminder_loop(application))
+ 
+ 
