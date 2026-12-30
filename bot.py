@@ -2701,7 +2701,7 @@ async def typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
 # handlers
 # --------------------------------------------------------------------------
 
-START_PHOTO_URL = WEBAPP_URL.rstrip("/") + "/IMG-20261224-WA0008.jpeg"
+START_PHOTO_URL = "https://adin199011-gif.github.io/ai-adm-bot/IMG-20261224-WA0008.jpeg"
 
 WELCOME_TEXT = """🤖 أهلاً بك في AI ADM
 
