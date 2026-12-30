@@ -2701,6 +2701,32 @@ async def typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
 # handlers
 # --------------------------------------------------------------------------
 
+START_PHOTO_URL = WEBAPP_URL.rstrip("/") + "/IMG-20261224-WA0008.jpeg"
+
+WELCOME_TEXT = """🤖 أهلاً بك في AI ADM
+
+مساعدك الدراسي الذكي على تلغرام:
+
+📚 اشرح أي موضوع بأسلوب مبسّط
+📄 لخّص نص أو ملف PDF / Word
+🎯 اختبارات MCQ وامتحانات تجريبية
+🃏 بطاقات مراجعة وخطط دراسة
+🎨 صور تعليمية
+⏰ تذكيرات بمواعيدك
+
+اختر من الأقسام تحت، أو اكتب سؤالك مباشرة."""
+
+BOT_DESCRIPTION = (
+    "🤖 AI ADM — مساعدك الدراسي الذكي على تلغرام\n"
+    "📚 شرح مبسّط لأي موضوع\n"
+    "📄 تلخيص ومستندات Word / PDF\n"
+    "🎯 اختبارات MCQ وامتحانات تجريبية وبطاقات مراجعة\n"
+    "🎨 صور تعليمية و⏰ تذكيرات\n"
+    "مجاني للطلاب."
+)
+BOT_SHORT_DESCRIPTION = "مساعدك الدراسي الذكي على تلغرام 📚"
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -2719,7 +2745,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.args = []
         await handler(update, context)
         return
-    await update.message.reply_text(HELP_TEXT, reply_markup=SECTION_KB)
+    try:
+        await update.message.reply_photo(
+            photo=START_PHOTO_URL, caption=WELCOME_TEXT, reply_markup=SECTION_KB
+        )
+    except Exception:
+        await update.message.reply_text(WELCOME_TEXT, reply_markup=SECTION_KB)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4902,6 +4933,17 @@ async def _post_init(application: Application) -> None:
             )
     except Exception:
         log.warning("set topics failed", exc_info=True)
+    for method, payload in (
+        ("setMyDescription", {"description": BOT_DESCRIPTION}),
+        ("setMyShortDescription", {"short_description": BOT_SHORT_DESCRIPTION}),
+    ):
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                await client.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", json=payload
+                )
+        except Exception:
+            log.warning("%s failed", method, exc_info=True)
     asyncio.create_task(_reminder_loop(application))
 
 
