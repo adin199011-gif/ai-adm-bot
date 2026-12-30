@@ -282,6 +282,63 @@ def model_kb(current: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+SECTION_KB = ReplyKeyboardMarkup(
+    [
+        ["🎯 الاختبارات", "📄 الملفات"],
+        ["📚 الشرح والتلخيص", "🎨 الصور"],
+        ["🗓️ التخطيط", "⏰ التذكيرات"],
+        ["⚙️ الإعدادات", "❓ المساعدة"],
+    ],
+    resize_keyboard=True,
+)
+
+SECTION_TEXTS = {
+    "🎯 الاختبارات": (
+        "🎯 الاختبارات — اختر من الأزرار:",
+        [[("🎯 اختبار سريع", "m:quiz"), ("📝 امتحان تجريبي", "m:exam")],
+         [("🃏 بطاقات مراجعة", "m:flashcards")]],
+    ),
+    "📄 الملفات": (
+        "📄 الملفات — اختر من الأزرار، أو أرسل ملف PDF/Word مباشرة والبوت يسألك شنو تريد:",
+        [[("📄 ملخص Word", "m:file"), ("📕 ملخص PDF", "m:pdf")],
+         [("📝 ملخصاتي", "m:notes")]],
+    ),
+    "📚 الشرح والتلخيص": (
+        "📚 الشرح والتلخيص:\n• /explain موضوع — شرح مبسط من الصفر\n"
+        "• /sum — رد على رسالة أو أرسل نص للتلخيص\n• /translate en نص — ترجمة",
+        [],
+    ),
+    "🎨 الصور": (
+        "🎨 الصور — اكتب /img ووصف الصورة، أو اضغط الزر:",
+        [[("🎨 أنشئ صورة", "m:img")]],
+    ),
+    "🗓️ التخطيط": (
+        "🗓️ التخطيط — اختر:",
+        [[("📚 خطة مراجعة", "m:plan"), ("🃏 بطاقات مراجعة", "m:flashcards")],
+         [("⏰ تذكيراتي", "m:reminders")]],
+    ),
+    "⏰ التذكيرات": (
+        "⏰ التذكيرات — اكتب: ذكرني بعد ساعة أراجع الفصل، أو بعد 10 دقايق …\n"
+        "وللعرض: /reminders",
+        [[("⏰ تذكيراتي", "m:reminders")]],
+    ),
+    "⚙️ الإعدادات": (
+        "⚙️ الإعدادات:\n• /model — اختيار النموذج\n• /length قصير|عادي|مفصل — طول الرد\n"
+        "• /progress — تقدمك\n• /new — محادثة جديدة",
+        [[("🤖 النموذج", "m:model")]],
+    ),
+}
+
+
+def section_kb(name: str) -> InlineKeyboardMarkup | None:
+    rows = SECTION_TEXTS.get(name, ("", []))[1]
+    if not rows:
+        return None
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(label, callback_data=cb) for label, cb in row] for row in rows]
+    )
+
+
 def main_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
@@ -2659,14 +2716,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.args = []
         await handler(update, context)
         return
-    await update.message.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
+    await update.message.reply_text(HELP_TEXT, reply_markup=SECTION_KB)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
     touch_user(update)
-    await update.message.reply_text(HELP_TEXT, reply_markup=main_menu_kb())
+    await update.message.reply_text(HELP_TEXT, reply_markup=SECTION_KB)
 
 
 async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3781,6 +3838,15 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if handler:
             await handler(update, context)
             return
+    tclean = text.strip()
+    if tclean in SECTION_TEXTS:
+        body, _rows = SECTION_TEXTS[tclean]
+        kb = section_kb(tclean)
+        if kb is not None:
+            await msg.reply_text(body, reply_markup=kb)
+        else:
+            await msg.reply_text(body)
+        return
     if text in MENU_HINTS:
         await msg.reply_text(MENU_HINTS[text])
         return
