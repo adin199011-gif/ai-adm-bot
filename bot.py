@@ -1207,7 +1207,9 @@ def save_wrong(user_id: int, topic: str, qs: list) -> None:
                 ),
             )
             conn.execute(
-                "DELETE FROM wrongq WHERE id NOT IN (SELECT id FROM wrongq ORDER BY id DESC LIMIT 300)"
+                "DELETE FROM wrongq WHERE user_id = ? AND id NOT IN "
+                "(SELECT id FROM wrongq WHERE user_id = ? ORDER BY id DESC LIMIT 300)",
+                (user_id, user_id),
             )
             conn.commit()
         finally:
@@ -2858,6 +2860,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "plan": cmd_plan,
         "flashcards": cmd_flashcards,
         "exam": cmd_exam,
+        "file": cmd_file,
+        "pdf": cmd_pdf,
         "help": cmd_help,
     }
     handler = start_map.get(payload)
