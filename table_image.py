@@ -66,7 +66,6 @@ def render_table_png(data: dict) -> bytes:
         raise ValueError("empty table")
 
     def _font(path, size):
-        # BASIC layout so our own reshaping/bidi is respected (Raqm would reverse it again)
         try:
             try:
                 return ImageFont.truetype(path, size, layout_engine=ImageFont.Layout.BASIC)
@@ -75,65 +74,106 @@ def render_table_png(data: dict) -> bytes:
         except Exception:
             return ImageFont.load_default()
 
-    f_title = _font(bot.PDF_BOLD_PATH, 74)
-    f_sub = _font(bot.PDF_FONT_PATH, 44)
-    f_head = _font(bot.PDF_BOLD_PATH, 40)
-    f_cell = _font(bot.PDF_FONT_PATH, 38)
-    f_foot = _font(bot.PDF_FONT_PATH, 34)
+    f_title = _font(bot.PDF_BOLD_PATH, 84)
+    f_sub = _font(bot.PDF_FONT_PATH, 48)
+    f_head = _font(bot.PDF_BOLD_PATH, 42)
+    f_cell = _font(bot.PDF_FONT_PATH, 42)
+    f_foot = _font(bot.PDF_FONT_PATH, 40)
 
     W = 1080
-    margin = 60
-    head_h = 96
-    row_h = 96
-    top = margin + (110 if title else 30) + (70 if subtitle else 20) + 30
-    table_h = (head_h if headers else 0) + row_h * len(rows)
-    H = top + table_h + (130 if footer else 80) + margin
+    margin = 70
+    head_h = 108
+    row_h = 102
+    gap = 14
+    top = margin + 40 + (120 if title else 20) + (76 if subtitle else 16) + 40
+    table_h = (head_h + gap if headers else 0) + len(rows) * (row_h + gap) - gap
+    H = top + max(table_h, 0) + (150 if footer else 70) + margin
 
-    img = Image.new("RGB", (W, H), (247, 245, 236))
+    bg = (250, 248, 240)
+    sage = (109, 150, 130)
+    sage_dark = (48, 92, 74)
+    img = Image.new("RGB", (W, H), bg)
     d = ImageDraw.Draw(img)
-    d.rectangle([22, 22, W - 22, H - 22], outline=(58, 110, 89), width=3)
 
-    y = margin
+    c = (196, 168, 128)
+    L = 85
+    o = 26
+    for (x0, y0, dx, dy) in (
+        (o, o, 1, 1),
+        (W - o, o, -1, 1),
+        (o, H - o, 1, -1),
+        (W - o, H - o, -1, -1),
+    ):
+        d.line([(x0, y0), (x0 + dx * L, y0)], fill=c, width=3)
+        d.line([(x0, y0), (x0, y0 + dy * L)], fill=c, width=3)
+
+    y = margin + 40
     if title:
-        d.text((W // 2, y + 50), _ar_shape(title), font=f_title, fill=(46, 94, 78), anchor="mm")
-        y += 110
+        d.text((W // 2, y + 58), _ar_shape(title), font=f_title, fill=sage_dark, anchor="mm")
+        y += 120
     if subtitle:
-        d.text((W // 2, y + 30), _ar_shape(subtitle), font=f_sub, fill=(176, 138, 90), anchor="mm")
-        y += 70
-    y += 30
+        d.text((W // 2, y + 36), _ar_shape(subtitle), font=f_sub, fill=(170, 132, 84), anchor="mm")
+        y += 76
+    y += 40
 
     table_w = W - 2 * margin
-    col_w = table_w / ncol
 
-    def col_x(cidx):
-        return margin + table_w - (cidx + 1) * col_w
+    weights = []
+    for cidx in range(ncol):
+        vals = []
+        if cidx < len(headers):
+            vals.append(headers[cidx])
+        for r in rows:
+            if cidx < len(r):
+                vals.append(r[cidx])
+        longest = max([len(v) for v in vals] or [4])
+        weights.append(max(3, min(14, longest)))
 
-    def draw_row(vals, yy, hh, is_head, fill):
-        if fill is not None:
-            d.rectangle([margin, yy, margin + table_w, yy + hh], fill=fill)
-        d.rectangle([margin, yy, margin + table_w, yy + hh], outline=(84, 138, 116), width=2)
+    total_w = sum(weights)
+    col_ws = [table_w * w / total_w for w in weights]
+    col_right = []
+    acc = margin + table_w
+    for cidx in range(ncol):
+        col_right.append(acc)
+        acc -= col_ws[cidx]
+
+    def col_bounds(cidx):
+        return col_right[cidx] - col_ws[cidx], col_right[cidx]
+
+    def draw_strip(vals, yy, hh, is_head, fill):
+        d.rounded_rectangle(
+            [margin, yy, margin + table_w, yy + hh],
+            radius=22,
+            fill=fill,
+            outline=(140, 172, 155) if not is_head else fill,
+            width=2,
+        )
         for cidx in range(ncol):
             v = vals[cidx] if cidx < len(vals) else ""
-            x = col_x(cidx)
-            d.line([x, yy, x, yy + hh], fill=(84, 138, 116), width=2)
+            x0, x1 = col_bounds(cidx)
             d.text(
-                (x + col_w / 2, yy + hh / 2),
+                ((x0 + x1) / 2, yy + hh / 2),
                 _ar_shape(v),
                 font=f_head if is_head else f_cell,
-                fill=(255, 255, 255) if is_head else (34, 48, 42),
+                fill=(255, 255, 255) if is_head else (30, 44, 38),
                 anchor="mm",
             )
 
     yy = y
     if headers:
-        draw_row(headers, yy, head_h, True, (111, 159, 139))
-        yy += head_h
+        draw_strip(headers, yy, head_h, True, sage)
+        yy += head_h + gap
     for i, r in enumerate(rows):
-        draw_row(r, yy, row_h, False, (255, 255, 255) if i % 2 == 0 else (232, 241, 236))
-        yy += row_h
+        draw_strip(r, yy, row_h, False, (255, 255, 255) if i % 2 == 0 else (228, 240, 233))
+        yy += row_h + gap
 
     if footer:
-        d.text((W // 2, yy + 70), _ar_shape(footer), font=f_foot, fill=(46, 94, 78), anchor="mm")
+        fy = yy + 55
+        fw = d.textlength(_ar_shape(footer), font=f_foot)
+        d.text((W // 2, fy), _ar_shape(footer), font=f_foot, fill=sage_dark, anchor="mm")
+        for sx in (-1, 1):
+            ex = W // 2 + sx * (fw / 2 + 34)
+            d.ellipse([ex - 7, fy - 7, ex + 7, fy + 7], fill=(170, 132, 84))
 
     buf = io.BytesIO()
     img.save(buf, "PNG")
