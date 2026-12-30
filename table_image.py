@@ -66,8 +66,12 @@ def render_table_png(data: dict) -> bytes:
         raise ValueError("empty table")
 
     def _font(path, size):
+        # BASIC layout so our own reshaping/bidi is respected (Raqm would reverse it again)
         try:
-            return ImageFont.truetype(path, size)
+            try:
+                return ImageFont.truetype(path, size, layout_engine=ImageFont.Layout.BASIC)
+            except Exception:
+                return ImageFont.truetype(path, size)
         except Exception:
             return ImageFont.load_default()
 
