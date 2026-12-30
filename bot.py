@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import table_image
+import text_image
 from deep_translator import GoogleTranslator
 from telegram import (
     BotCommand,
@@ -4065,6 +4066,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
             return
         await typing(context, msg.chat_id)
+        if text_image.looks_like_text_card(prompt):
+            if await text_image.text_card_from_request(msg, text):
+                add_history(msg.chat_id, "user", text[:2000])
+                add_history(msg.chat_id, "model", "[صورة نص مرسوم]")
+                return
         try:
             data = await make_image(prompt)
             await msg.reply_photo(photo=data, caption=f"🎨 {prompt[:200]}")
