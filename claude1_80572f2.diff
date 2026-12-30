@@ -1,0 +1,22 @@
+--- a/bot.py
++++ b/bot.py
+@@ -1207,7 +1207,9 @@
+                 ),
+             )
+             conn.execute(
+-                "DELETE FROM wrongq WHERE id NOT IN (SELECT id FROM wrongq ORDER BY id DESC LIMIT 300)"
++                "DELETE FROM wrongq WHERE user_id = ? AND id NOT IN "
++                "(SELECT id FROM wrongq WHERE user_id = ? ORDER BY id DESC LIMIT 300)",
++                (user_id, user_id),
+             )
+             conn.commit()
+         finally:
+@@ -2858,6 +2860,8 @@
+         "plan": cmd_plan,
+         "flashcards": cmd_flashcards,
+         "exam": cmd_exam,
++        "file": cmd_file,
++        "pdf": cmd_pdf,
+         "help": cmd_help,
+     }
+     handler = start_map.get(payload)
