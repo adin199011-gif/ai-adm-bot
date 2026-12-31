@@ -2638,16 +2638,34 @@ async def _arabic_overlay_image(msg, prompt: str) -> bool:
         while size > 30 and d.textlength(shaped, font=font) > W * 0.86:
             size -= 8
             font = font.font_variant(size=size)
+        from PIL import ImageFilter
+
         cy = int(H * 0.42)
-        d.text(
-            (W // 2, cy),
-            shaped,
-            font=font,
-            fill=(255, 244, 214),
-            anchor="mm",
-            stroke_width=max(2, size // 28),
-            stroke_fill=(18, 26, 38),
-        )
+        mask = Image.new("L", (W, H), 0)
+        md = ImageDraw.Draw(mask)
+        md.text((W // 2, cy), shaped, font=font, fill=255, anchor="mm")
+        bbox = mask.getbbox() or (0, 0, W, H)
+        # warm outer glow
+        glow = mask.filter(ImageFilter.GaussianBlur(max(10, size // 7)))
+        glow_layer = Image.new("RGB", (W, H), (255, 214, 140))
+        img = Image.composite(glow_layer, img, glow.point(lambda v: int(v * 0.55)))
+        # soft dark shadow
+        shade = mask.filter(ImageFilter.GaussianBlur(max(4, size // 24)))
+        shadow = Image.new("RGB", (W, H), (10, 16, 26))
+        img.paste(shadow, (0, int(size * 0.05)), shade.point(lambda v: int(v * 0.65)))
+        # vertical gold gradient
+        grad = Image.new("RGB", (W, H), (0, 0, 0))
+        gd = ImageDraw.Draw(grad)
+        top = max(0, bbox[1] - 4)
+        bot = min(H, bbox[3] + 4)
+        span = max(1, bot - top)
+        for yy in range(top, bot):
+            f = (yy - top) / span
+            r = int(255 - 46 * f)
+            g = int(238 - 80 * f)
+            b = int(176 - 90 * f)
+            gd.line([(0, yy), (W, yy)], fill=(r, g, b))
+        img = Image.composite(grad, img, mask)
         buf = _io.BytesIO()
         img.save(buf, "PNG")
         await msg.reply_photo(photo=buf.getvalue(), caption=f"🎨 {prompt[:200]}")
