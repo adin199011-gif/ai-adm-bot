@@ -2582,6 +2582,81 @@ async def to_english(text: str) -> str:
     return text
 
 
+_AR_RE = re.compile(r"[\u0600-\u06FF]")
+
+
+async def _arabic_overlay_image(msg, prompt: str) -> bool:
+    """Draw requested Arabic text ourselves (Amiri) over a generated background."""
+    import io as _io
+
+    from PIL import Image, ImageDraw, ImageFont, features
+
+    plan_prompt = (
+        "الطلب التالي لصورة فيها كتابة عربية. أعد JSON فقط بهذا الشكل:\n"
+        '{"text":"النص العربي الذي يجب كتابته حرفياً وكلمات قليلة","scene":"English scene description, no text"}\n'
+        "text = الكلمة أو العبارة العربية المطلوب كتابتها بالصورة فقط.\n\nالطلب: "
+        + prompt[:400]
+    )
+    plan = {}
+    try:
+        raw = await gemini_generate(
+            [{"role": "user", "parts": [{"text": plan_prompt}]}],
+            max_tokens=200,
+            chat_id=None,
+        )
+        plan = _extract_json(raw) or {}
+    except Exception:
+        plan = {}
+    txt = str(plan.get("text") or "").strip()
+    scene = str(plan.get("scene") or "").strip()
+    if not txt or not _AR_RE.search(txt) or len(txt) > 60:
+        return False
+    if not scene or _AR_RE.search(scene):
+        scene = "beautiful scenic landscape background, no text, highly detailed"
+    data = await make_image(scene, aspect="1:1")
+    try:
+        await _ensure_pdf_font()
+    except Exception:
+        pass
+    try:
+        raqm = features.check("raqm")
+        engine = ImageFont.Layout.RAQM if raqm else ImageFont.Layout.BASIC
+        img = Image.open(_io.BytesIO(data)).convert("RGB")
+        W, H = img.size
+        d = ImageDraw.Draw(img)
+        shaped = text_image._ar_shape(txt)
+        size = int(H * (0.22 if len(txt) <= 12 else 0.14))
+        font = None
+        for path in (PDF_BOLD_PATH, PDF_FONT_PATH, "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+            try:
+                font = ImageFont.truetype(path, size, layout_engine=engine)
+                break
+            except Exception:
+                continue
+        if font is None:
+            return False
+        while size > 30 and d.textlength(shaped, font=font) > W * 0.86:
+            size -= 8
+            font = font.font_variant(size=size)
+        cy = int(H * 0.42)
+        d.text(
+            (W // 2, cy),
+            shaped,
+            font=font,
+            fill=(255, 244, 214),
+            anchor="mm",
+            stroke_width=max(2, size // 28),
+            stroke_fill=(18, 26, 38),
+        )
+        buf = _io.BytesIO()
+        img.save(buf, "PNG")
+        await msg.reply_photo(photo=buf.getvalue(), caption=f"🎨 {prompt[:200]}")
+        return True
+    except Exception as e:
+        log.warning("arabic overlay failed: %s", e)
+        return False
+
+
 async def make_image(prompt: str, aspect: str = "1:1") -> bytes:
     prompt = await to_english(prompt)
     if "highly detailed" not in prompt:
@@ -5410,6 +5485,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "اكتبلي شنو تريد بالصورة بالضبط 🎨\n"
                 "أو رُد على صورة بـ «حسّنها» وأنا أسوي نسخة أحسن منها"
             )
+            return
+        if _AR_RE.search(prompt) and await _arabic_overlay_image(msg, prompt):
+            add_history(msg.chat_id, "user", text[:2000])
+            add_history(msg.chat_id, "model", "[صورة مع كتابة عربية]")
             return
         if await image_studio.send_image(msg, update.effective_user.id, prompt):
             add_history(msg.chat_id, "user", text[:2000])
