@@ -1628,32 +1628,34 @@ def parse_natural_when(text: str):
     )
     if m:
         has_num = bool(m.group(1))
-        num = float(m.group(1)) if has_num else 1.0
-        frac = m.group(2)
+        pre = m.group(2)
         unit = m.group(3)
         cut_end = m.end()
-        if not frac:
-            post = re.search(
-                r"^\s*و\s*(نص|نصف|ربع)", t[m.end(): m.end() + 20]
-            )
-            if post:
-                frac = post.group(1)
-                cut_end = m.end() + post.end()
+        post = None
+        if not pre:
+            pm = re.search(r"^\s*و\s*(نص|نصف|ربع)", t[m.end(): m.end() + 20])
+            if pm:
+                post = pm.group(1)
+                cut_end = m.end() + pm.end()
+        dual = unit in ("دقيقتين", "دقيقتان", "ساعتين", "يومين")
+        if dual:
+            num = 2.0
+        elif has_num:
+            num = float(m.group(1))
+        elif pre:
+            num = 0.0
+        else:
+            num = 1.0
+        frac = pre or post
         if frac in ("نص", "نصف"):
-            num = (num + 0.5) if has_num else 0.5
+            num += 0.5
         elif frac == "ربع":
-            num = (num + 0.25) if has_num else 0.25
-        if unit in ("دقيقتين", "دقيقتان"):
-            secs = 120
-        elif unit.startswith("دق"):
+            num += 0.25
+        if unit.startswith("دق"):
             secs = num * 60
-        elif unit == "ساعتين":
-            secs = 7200
         elif unit.startswith("ساع"):
             secs = num * 3600
-        elif unit == "يومين":
-            secs = 2 * 86400
-        elif unit in ("يوم", "أيام", "ايام"):
+        elif unit in ("يوم", "يومين", "أيام", "ايام"):
             secs = num * 86400
         else:
             secs = num * 7 * 86400
@@ -2775,6 +2777,11 @@ def strip_md(text: str) -> str:
     return "\n".join(clean_markdown(l) for l in (text or "").splitlines())
 
 
+def _is_table_line(line: str) -> bool:
+    t = clean_markdown(line).strip()
+    return t.count("|") >= 2 and not t.startswith("#") and not t.startswith("•")
+
+
 def _split_table_row(line: str) -> list[str]:
     t = line.strip()
     if t.startswith("|"):
@@ -2850,10 +2857,10 @@ def build_docx(notes: str) -> str:
         if not stripped:
             i += 1
             continue
-        if stripped.startswith("|") and stripped.count("|") >= 2:
+        if _is_table_line(lines[i]):
             rows: list[list[str]] = []
             j = i
-            while j < len(lines) and clean_markdown(lines[j]).strip().startswith("|"):
+            while j < len(lines) and _is_table_line(lines[j]):
                 cells = _split_table_row(clean_markdown(lines[j]))
                 if not _is_sep_row(cells):
                     rows.append(cells)
@@ -2911,6 +2918,14 @@ def build_docx(notes: str) -> str:
                 _rtl_para(para)
             else:
                 para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.LEFT
+            head_s = line.strip()
+            if re.match(r"^\d+\s*[\.\)]", head_s) or re.match(
+                r"^(?:[A-C]|[أ-ج])[\]\)\.]", head_s
+            ):
+                try:
+                    para.paragraph_format.keep_with_next = True
+                except Exception:
+                    pass
             if indent:
                 try:
                     para.paragraph_format.left_indent = Cm(min(indent, 10) * 0.4)
@@ -3050,10 +3065,10 @@ async def build_pdf(notes: str) -> str:
         if not line:
             i += 1
             continue
-        if line.startswith("|") and line.count("|") >= 2:
+        if _is_table_line(lines[i]):
             rows: list[list[str]] = []
             j = i
-            while j < len(lines) and clean_markdown(lines[j]).strip().startswith("|"):
+            while j < len(lines) and _is_table_line(lines[j]):
                 cells = _split_table_row(clean_markdown(lines[j]))
                 if not _is_sep_row(cells):
                     rows.append(cells)
@@ -3217,14 +3232,30 @@ async def _build_pdf_pro(notes: str, title: str = "") -> str:
         "toc3", parent=toc2, fontSize=10.5, rightIndent=26, textColor=colors.HexColor("#555555")
     )
 
+    def _short_title(txt: str) -> str:
+        txt = (txt or "").strip()
+        if len(txt) <= 70:
+            return txt
+        cut = txt[:70].rsplit(" ", 1)[0].strip()
+        return cut or txt[:70]
+
     doc_title = (title or "").strip()
     if not doc_title:
+        head = ""
         for ln in notes.splitlines():
-            s = clean_markdown(ln).strip().lstrip("#").strip()
-            if s:
-                doc_title = s[:70]
+            cl = clean_markdown(ln).strip()
+            if cl.startswith("#"):
+                head = cl.lstrip("#").strip()
                 break
-    doc_title = doc_title or "ملخص"
+        if head:
+            doc_title = head
+        else:
+            for ln in notes.splitlines():
+                s = clean_markdown(ln).strip().lstrip("#").strip()
+                if s:
+                    doc_title = s
+                    break
+    doc_title = _short_title(doc_title) or "ملخص"
 
     W = A4[0] - 3.8 * cm - 12
     story: list = []
@@ -3238,6 +3269,10 @@ async def _build_pdf_pro(notes: str, title: str = "") -> str:
 
     toc = TableOfContents()
     toc.levelStyles = [toc1, toc2, toc3]
+    try:
+        toc.dotsMinLevel = 0
+    except Exception:
+        pass
     story.append(Paragraph(shape(esc("الفهرس")) if ok else "الفهرس", toc_title))
     story.append(toc)
     story.append(PageBreak())
@@ -3249,10 +3284,10 @@ async def _build_pdf_pro(notes: str, title: str = "") -> str:
         if not line:
             i += 1
             continue
-        if line.startswith("|") and line.count("|") >= 2:
+        if _is_table_line(lines[i]):
             rows: list[list[str]] = []
             j = i
-            while j < len(lines) and clean_markdown(lines[j]).strip().startswith("|"):
+            while j < len(lines) and _is_table_line(lines[j]):
                 cells = _split_table_row(clean_markdown(lines[j]))
                 if not _is_sep_row(cells):
                     rows.append(cells)
@@ -3410,7 +3445,10 @@ def is_image_request(text: str) -> bool:
     stripped = IMAGE_PREFIX_RE.sub("", t, count=1)
     if stripped != t and stripped:
         return True
-    if any(k in t for k in NOT_IMAGE_WORDS):
+    card = text_image.looks_like_text_card(t)
+    if any(k in t for k in NOT_IMAGE_WORDS) and not (
+        card and any(k in t for k in IMAGE_PHRASES)
+    ):
         return False
     if any(k in t for k in IMAGE_PHRASES):
         return True
@@ -5040,18 +5078,18 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await improve_photo(update, context, ref.document.file_id)
             return
         prompt = clean_image_prompt(text)
+        await typing(context, msg.chat_id)
+        if text_image.looks_like_text_card(text) or text_image.looks_like_text_card(prompt):
+            if await text_image.text_card_from_request(msg, text):
+                add_history(msg.chat_id, "user", text[:2000])
+                add_history(msg.chat_id, "model", "[صورة نص مرسوم]")
+                return
         if len(prompt.split()) < 2:
             await msg.reply_text(
                 "اكتبلي شنو تريد بالصورة بالضبط 🎨\n"
                 "أو رُد على صورة بـ «حسّنها» وأنا أسوي نسخة أحسن منها"
             )
             return
-        await typing(context, msg.chat_id)
-        if text_image.looks_like_text_card(prompt):
-            if await text_image.text_card_from_request(msg, text):
-                add_history(msg.chat_id, "user", text[:2000])
-                add_history(msg.chat_id, "model", "[صورة نص مرسوم]")
-                return
         if await image_studio.send_image(msg, update.effective_user.id, prompt):
             add_history(msg.chat_id, "user", text[:2000])
             add_history(msg.chat_id, "model", "[صورة مولّدة]")
@@ -6009,6 +6047,24 @@ def _wrap_threading(bot) -> None:
         setattr(bot, name, make(orig))
 
 
+async def _heartbeat_loop() -> None:
+    while True:
+        try:
+            conn = _db()
+            try:
+                conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (k, v) VALUES ('heartbeat', ?)",
+                    (str(time.time()),),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
+        await asyncio.sleep(60)
+
+
 async def startup_health_check(app) -> None:
     if not ADMIN_ID:
         return
@@ -6104,6 +6160,7 @@ async def _post_init(application: Application) -> None:
             log.warning("%s failed", method, exc_info=True)
     asyncio.create_task(_reminder_loop(application))
     asyncio.create_task(review_nudge.loop(application))
+    asyncio.create_task(_heartbeat_loop())
     try:
         await startup_health_check(application)
     except Exception:
