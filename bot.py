@@ -2893,11 +2893,18 @@ async def build_pdf(notes: str) -> str:
                 ncol = max(len(r) for r in rows)
                 data = []
                 for ri, r in enumerate(rows):
-                    data.append([
-                        Paragraph(rtl_markup(r[c], cell_head if ri == 0 else cell, W / ncol - 16) if c < len(r) and r[c] else "",
-                                  cell_head if ri == 0 else cell)
-                        for c in range(ncol)
-                    ])
+                    row_cells = []
+                    for c in range(ncol):
+                        val = r[c] if c < len(r) else ""
+                        if val and re.search(r"[\u0600-\u06FF]", val):
+                            st = cell_head if ri == 0 else cell
+                            row_cells.append(Paragraph(rtl_markup(val, st, W / ncol - 16), st))
+                        elif val:
+                            stl = cell_head_l if ri == 0 else cell_l
+                            row_cells.append(Paragraph(esc(val), stl))
+                        else:
+                            row_cells.append("")
+                    data.append(row_cells)
                 tbl = Table(data, colWidths=[W / ncol] * ncol, repeatRows=1)
                 tbl.setStyle(
                     TableStyle(
@@ -3008,10 +3015,17 @@ async def _build_pdf_pro(notes: str, title: str = "") -> str:
         leading=21, spaceAfter=3,
     )
     bullet = ParagraphStyle("pbl", parent=body, rightIndent=0, leftIndent=8)
+    body_ltr = ParagraphStyle("pbltr", parent=body, alignment=0, leftIndent=0, rightIndent=8)
+    bullet_ltr = ParagraphStyle("pblltr", parent=bullet, alignment=0)
+    h1_ltr = ParagraphStyle("ph1ltr", parent=h1, alignment=0)
+    h2_ltr = ParagraphStyle("ph2ltr", parent=h2, alignment=0)
+    h3_ltr = ParagraphStyle("ph3ltr", parent=h3, alignment=0)
     cell = ParagraphStyle(
         "pc", parent=styles["BodyText"], fontName=font, alignment=1, fontSize=10.5, leading=16
     )
     cell_head = ParagraphStyle("pch", parent=cell, fontName=bold, textColor=colors.HexColor("#FFFFFF"))
+    cell_l = ParagraphStyle("pcl", parent=cell, alignment=0)
+    cell_head_l = ParagraphStyle("pchl", parent=cell_l, fontName=bold, textColor=colors.HexColor("#FFFFFF"))
     toc_title = ParagraphStyle(
         "tocT", parent=h1, alignment=1, fontSize=20, leading=28, spaceAfter=12
     )
@@ -3091,14 +3105,25 @@ async def _build_pdf_pro(notes: str, title: str = "") -> str:
             lvl = min(len(line) - len(line.lstrip("#")), 3)
             plain = esc(line.lstrip("#").strip())
             hs = {1: h1, 2: h2, 3: h3}[lvl]
-            para = Paragraph(rtl_markup(line.lstrip("#").strip(), hs, W - 14), hs)
+            head_text = line.lstrip("#").strip()
+            if re.search(r"[\u0600-\u06FF]", head_text):
+                para = Paragraph(rtl_markup(head_text, hs, W - 14), hs)
+            else:
+                hsl = {1: h1_ltr, 2: h2_ltr, 3: h3_ltr}[lvl]
+                para = Paragraph(esc(head_text), hsl)
             para._toc_text = esc(shape(line.lstrip("#").strip())) if ok else plain
             para._toc_level = lvl - 1
             story.append(para)
             story.append(Spacer(1, 2))
         else:
-            safe = rtl_markup(line, bullet if line.startswith("•") else body, W - 24)
-            story.append(Paragraph(safe, bullet if line.startswith("•") else body))
+            is_bullet = line.startswith("•")
+            if re.search(r"[\u0600-\u06FF]", line):
+                stl = bullet if is_bullet else body
+                safe = rtl_markup(line, stl, W - 24)
+            else:
+                stl = bullet_ltr if is_bullet else body_ltr
+                safe = esc(line)
+            story.append(Paragraph(safe, stl))
         i += 1
 
     class _TocDoc(SimpleDocTemplate):
