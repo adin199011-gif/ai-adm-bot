@@ -2762,7 +2762,12 @@ def clean_markdown(line: str) -> str:
     if line.strip() in ("*", "***", "___", "---"):
         return ""
     line = re.sub(r"^(\s*)[*\-]\s+", r"\1• ", line)
-    line = re.sub(r"^\s*#+\s*", lambda m: m.group(0).strip() + " ", line)
+    line = re.sub(r"^\s*#+\s*", "", line)
+    if "$" in line:
+        line = line.replace("$", "")
+        line = re.sub(r"\\[a-zA-Z]+\{([^{}]*)\}", r"\1", line)
+        line = re.sub(r"\\[a-zA-Z]+", "", line)
+        line = re.sub(r"\s{2,}", " ", line)
     return line.rstrip()
 
 
@@ -3826,8 +3831,9 @@ async def cmd_drug(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 THINK_SYS = (
-    "أنت مدرّس دقيق يحل المسائل خطوة بخطوة باللغة العربية. "
-    "أظهر الخطوات بترتيب واضح، تحقق من وحدات القياس، واذكر الجواب النهائي بسطر منفصل."
+    "أنت مدرّس دقيق يحل المسائل خطوة بخطوة بنفس لغة سؤال الطالب. "
+    "أظهر الخطوات بترتيب واضح، تحقق من وحدات القياس، واذكر الجواب النهائي بسطر منفصل. "
+    "اكتب نصاً عادياً بسيطاً بدون أي رموز ماركداون أو LaTeX (بدون ** و # و $ و \\)."
 )
 
 
