@@ -619,8 +619,8 @@ def _gkey(text: str, length_pref: str) -> str:
     return hashlib.sha1(f"{length_pref}|{norm}".encode("utf-8")).hexdigest()
 
 
-def gcache_get(text: str, length_pref: str):
-    if len(text or "") < 24:
+def gcache_get(text: str, length_pref: str, min_len: int = 24):
+    if len(text or "") < min_len:
         return None
     conn = _db()
     try:
@@ -635,8 +635,8 @@ def gcache_get(text: str, length_pref: str):
     return row[0]
 
 
-def gcache_put(text: str, length_pref: str, value: str) -> None:
-    if len(text or "") < 24 or not value:
+def gcache_put(text: str, length_pref: str, value: str, min_len: int = 24) -> None:
+    if len(text or "") < min_len or not value:
         return
     conn = _db()
     try:
@@ -2168,11 +2168,14 @@ async def _reply_chunks(msg, text: str, first_msg=None) -> None:
         if idx == 0 and first_msg is not None:
             try:
                 if first_msg.text != part:
-                    await _safe_edit(first_msg, part)
+                    if not await _safe_edit(first_msg, part):
+                        await msg.reply_text(part)
                 continue
             except Exception as e:
                 if "not modified" in str(e).lower():
                     continue
+                await msg.reply_text(part)
+                continue
         if idx:
             await asyncio.sleep(0.3)
         await msg.reply_text(part)
@@ -3334,11 +3337,16 @@ async def _build_pdf_pro(notes: str, title: str = "") -> str:
                 ncol = max(len(r) for r in rows)
                 data = []
                 for ri, r in enumerate(rows):
-                    data.append([
-                        Paragraph(rtl_markup(r[c], cell_head if ri == 0 else cell, W / ncol - 16) if c < len(r) and r[c] else "",
-                                  cell_head if ri == 0 else cell)
-                        for c in range(ncol)
-                    ])
+                    row_cells = []
+                    for c in range(ncol):
+                        val = r[c] if c < len(r) and r[c] else ""
+                        if re.search(r"[\u0600-\u06FF]", val):
+                            st_c = cell_head if ri == 0 else cell
+                            row_cells.append(Paragraph(rtl_markup(val, st_c, W / ncol - 16), st_c))
+                        else:
+                            st_c = cell_head_l if ri == 0 else cell_l
+                            row_cells.append(Paragraph(esc(val), st_c))
+                    data.append(row_cells)
                 tbl = Table(data, colWidths=[W / ncol] * ncol, repeatRows=1)
                 tbl.setStyle(TableStyle([
                     ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#9AA7B4")),
@@ -3701,8 +3709,17 @@ async def cmd_calc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(CALC_USAGE)
         return
     bump_usage(update.effective_user.id, "calc")
+    bad = [x for x in nums[:3] if x is None or x < 0]
+    if kind in ("dose", "جرعة", "جرعه") and len(nums) > 2 and (nums[2] is None or nums[2] < 0):
+        bad.append(nums[2])
+    if bad:
+        await msg.reply_text("❌ الأرقام ما تنفع — لازم كل القيم موجبة.")
+        return
     if kind in ("dose", "جرعة", "جرعه"):
         w, d = nums[0], nums[1]
+        if w == 0 or d == 0:
+            await msg.reply_text("❌ الوزن والجرعة لازم يكونون أكبر من صفر.")
+            return
         total = w * d
         out = f"💊 الجرعة: {w:g} كغم × {d:g} ملغ/كغم = {total:g} ملغ للجرعة الواحدة"
         if len(nums) > 2 and nums[2]:
@@ -3711,8 +3728,11 @@ async def cmd_calc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if kind in ("dil", "تخفيف", "تخفيفي"):
         c1, v1, c2 = nums[0], nums[1], nums[2]
-        if c2 == 0:
-            await msg.reply_text("التركيز النهائي لا يصير صفر.")
+        if c2 == 0 or c1 == 0 or v1 == 0:
+            await msg.reply_text("❌ التركيز والحجم لازم يكونون أكبر من صفر.")
+            return
+        if c2 > c1:
+            await msg.reply_text("❌ لا يمكن التخفيف إلى تركيز أعلى من التركيز الأصلي.")
             return
         v2 = c1 * v1 / c2
         add = v2 - v1
@@ -3727,6 +3747,9 @@ async def cmd_calc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         mass, vol = nums[0], nums[1]
         if vol == 0:
             await msg.reply_text("الحجم لا يصير صفر.")
+            return
+        if mass == 0:
+            await msg.reply_text("❌ الكتلة لازم تكون أكبر من صفر.")
             return
         pct = mass / vol * 100
         await msg.reply_text(
@@ -3763,7 +3786,7 @@ async def cmd_drug(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
     key = "drug:" + name.lower()[:120]
-    cached = gcache_get(key, "long")
+    cached = gcache_get(key, "long", min_len=6)
     if cached:
         await msg.reply_text(cached + "\n\n🎓 للمراجعة والدراسة فقط")
         return
@@ -3782,7 +3805,7 @@ async def cmd_drug(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if len(out) < 40:
         await msg.reply_text("ما كدرت أطلع بطاقة موثوقة لهذا الاسم، جرب الاسم العلمي بالإنجليزية.")
         return
-    gcache_put(key, "long", out)
+    gcache_put(key, "long", out, min_len=6)
     bump_usage(update.effective_user.id, "drug")
     await msg.reply_text(out[:3900] + "\n\n🎓 للمراجعة والدراسة فقط")
 
@@ -4975,7 +4998,15 @@ async def cmd_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     add_history(msg.chat_id, "user", "/pdf " + topic[:200])
     add_history(msg.chat_id, "model", notes[:2000])
     add_topic("pdf", topic)
-    path = await build_pdf_pro(notes, title=topic[:80])
+    _t = (topic or "").strip()
+    _title_arg = ""
+    if (
+        _t
+        and len(_t) <= 50
+        and not re.search(r"(سويلي|سولي|سوي|اعملي|اعمل|اريد|أريد|ملخص|لخص|جدول|صور|pdf|عن|في)", _t, re.I)
+    ):
+        _title_arg = _t[:60]
+    path = await build_pdf_pro(notes, title=_title_arg)
     try:
         with open(path, "rb") as fh:
             await msg.reply_document(
@@ -5286,35 +5317,6 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ):
         await cmd_review(update, context)
         return
-    if STRICT_DOC.get(msg.chat_id) and DOC_CACHE.get(msg.chat_id):
-        await typing(context, msg.chat_id)
-        doc_txt = DOC_CACHE[msg.chat_id]
-        try:
-            strict_ans = await gemini_generate(
-                [
-                    {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "text": "نص الملزمة:\n"
-                                + doc_txt[:60000]
-                                + "\n\nسؤال الطالب: "
-                                + text[:1500]
-                            }
-                        ],
-                    }
-                ],
-                system=STRICT_DOC_PROMPT,
-                max_tokens=2048,
-                chat_id=None,
-            )
-        except Exception as e:
-            record_error("strict", str(e))
-            strict_ans = f"ما كدرت أجاوب: {e}"
-        add_history(msg.chat_id, "user", text[:2000])
-        add_history(msg.chat_id, "model", strict_ans[:4000])
-        await _reply_chunks(msg, _final_clean(strict_ans)[:4000])
-        return
     is_question = (
         "؟" in text
         or "?" in text
@@ -5389,6 +5391,53 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             context.args = text.split()
         await cmd_sum(update, context)
         return
+    _cid = msg.chat_id
+    _strict_on = STRICT_DOC.get(_cid)
+    if _strict_on is None:
+        _strict_on = _strict_load(_cid)
+        STRICT_DOC[_cid] = _strict_on
+    if _strict_on:
+        if not DOC_CACHE.get(_cid):
+            saved = load_doc_state(_cid)
+            if saved:
+                DOC_CACHE[_cid] = saved[0]
+                if saved[1]:
+                    RICH_CACHE[_cid] = saved[1]
+        if DOC_CACHE.get(_cid):
+            await typing(context, _cid)
+            doc_txt = DOC_CACHE[_cid]
+            note_long = ""
+            if len(doc_txt) > 200000:
+                doc_txt = doc_txt[:200000]
+                note_long = "\n(الملزمة طويلة فشملت أول 200 ألف حرف فقط؛ إذا الجواب مو بهاي الأجزاء اذكر ذلك.)"
+            try:
+                strict_ans = await gemini_generate(
+                    [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {
+                                    "text": "نص الملزمة:\n"
+                                    + doc_txt
+                                    + note_long
+                                    + "\n\nسؤال الطالب: "
+                                    + text[:1500]
+                                }
+                            ],
+                        }
+                    ],
+                    system=STRICT_DOC_PROMPT,
+                    max_tokens=2048,
+                    chat_id=None,
+                )
+            except Exception as e:
+                record_error("strict", str(e))
+                strict_ans = f"ما كدرت أجاوب: {e}"
+            add_history(_cid, "user", text[:2000])
+            add_history(_cid, "model", strict_ans[:4000])
+            await _reply_chunks(msg, _final_clean(strict_ans)[:4000])
+            return
+
     await typing(context, msg.chat_id)
     reply_ctx = await build_reply_context(update, context)
     text_part = text[:4000]
@@ -5961,6 +6010,40 @@ async def _set_menu_text(msg, text: str, kb=None) -> None:
 
 
 STRICT_DOC: dict[int, bool] = {}
+
+
+def _strict_load(chat_id: int) -> bool:
+    try:
+        conn = _db()
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+            row = conn.execute(
+                "SELECT v FROM meta WHERE k = ?", (f"strict:{chat_id}",)
+            ).fetchone()
+            return bool(row and str(row[0]) == "1")
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def _strict_save(chat_id: int, val: bool) -> None:
+    try:
+        conn = _db()
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+            if val:
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
+                    (f"strict:{chat_id}", "1"),
+                )
+            else:
+                conn.execute("DELETE FROM meta WHERE k = ?", (f"strict:{chat_id}",))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
 STRICT_DOC_PROMPT = (
     "أنت مساعد دراسة. اجِب عن سؤال الطالب اعتماداً على نص الملزمة المرفقة فقط. "
     "إذا المعلومة غير موجودة في الملزمة كول بصراحة: «هذه المعلومة غير موجودة في الملزمة» "
@@ -5973,11 +6056,13 @@ async def run_doc_action(msg, action: str) -> None:
     if action == "strict":
         if STRICT_DOC.get(chat_id):
             STRICT_DOC.pop(chat_id, None)
+            _strict_save(chat_id, False)
             await _set_menu_text(
                 msg, "✅ رجع الوضع العادي — أجاوبك من كل مصادر المعرفة.", doc_menu_kb()
             )
         else:
             STRICT_DOC[chat_id] = True
+            _strict_save(chat_id, True)
             await _set_menu_text(
                 msg,
                 "📌 وضع «من الملزمة فقط» شغال — اسألني أي شي من هذا الملف وأجاوبك منه حصراً، "
