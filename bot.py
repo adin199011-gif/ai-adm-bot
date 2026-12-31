@@ -3603,24 +3603,25 @@ async def typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
 
 START_PHOTO_URL = "https://adin199011-gif.github.io/ai-adm-bot/IMG-20261224-WA0008.jpeg"
 
-WELCOME_TEXT = """🤖 أهلاً بك في AI ADM
+WELCOME_TEXT = """🤖 AI ADM
+مساعدك الدراسي على تلغرام — مجاني للطلاب
 
-مساعدك الدراسي الذكي على تلغرام:
-
-📚 اشرح أي موضوع بأسلوب مبسّط
-📄 لخّص نص أو ملف PDF / Word
+📚 شرح مبسّط لأي موضوع
+📄 تلخيص ملفات PDF و Word بدقة
 🎯 اختبارات MCQ وامتحانات تجريبية
+💊 بطاقة دواء • حاسبة صيدلانية • مقارنة دوائين
 🃏 بطاقات مراجعة وخطط دراسة
-🎨 صور تعليمية
+🎨 صور تعليمية ذكية
 ⏰ تذكيرات بمواعيدك
 
-اختر من الأقسام تحت، أو اكتب سؤالك مباشرة."""
+اكتب سؤالك مباشرة، أو اختر من الأقسام تحت 👇"""
 
 BOT_DESCRIPTION = (
     "🤖 AI ADM — مساعدك الدراسي الذكي على تلغرام\n"
     "📚 شرح مبسّط لأي موضوع\n"
-    "📄 تلخيص ومستندات Word / PDF\n"
+    "📄 تلخيص وملفات Word / PDF بالعربي والإنجليزي\n"
     "🎯 اختبارات MCQ وامتحانات تجريبية وبطاقات مراجعة\n"
+    "💊 بطاقة دواء وحاسبة صيدلانية ومقارنة دوائين\n"
     "🎨 صور تعليمية و⏰ تذكيرات\n"
     "مجاني للطلاب."
 )
@@ -3632,6 +3633,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return await deny(update)
     touch_user(update)
     payload = ((context.args or [""])[0] or "").strip().lower()
+    if payload == "calc":
+        PENDING[update.effective_chat.id] = "calc"
+        await update.message.reply_text(CALC_USAGE)
+        return
     start_map = {
         "quiz": cmd_quiz,
         "review": cmd_review,
@@ -3641,6 +3646,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "file": cmd_file,
         "pdf": cmd_pdf,
         "help": cmd_help,
+        "drug": cmd_drug,
+        "compare": cmd_compare,
+        "think": cmd_think,
     }
     handler = start_map.get(payload)
     if handler is not None and handler is not cmd_help:
@@ -6600,6 +6608,10 @@ async def on_web_app_data(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     msg = update.message
     wad = getattr(msg, "web_app_data", None)
     data = (wad.data if wad else "").strip().lower()
+    if data == "calc":
+        PENDING[msg.chat_id] = "calc"
+        await msg.reply_text(CALC_USAGE)
+        return
     handlers = {
         "quiz": cmd_quiz,
         "review": cmd_review,
@@ -6607,6 +6619,10 @@ async def on_web_app_data(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "flashcards": cmd_flashcards,
         "exam": cmd_exam,
         "help": cmd_help,
+        "drug": cmd_drug,
+        "compare": cmd_compare,
+        "think": cmd_think,
+        "calc": cmd_calc,
     }
     handler = handlers.get(data)
     if handler is None:
