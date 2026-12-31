@@ -220,7 +220,7 @@ MODEL_NAMES = {
     "cloudflare": "Cloudflare فقط (llama-3.3-70b)",
 }
 
-LETTERS = {"أ": 0, "ا": 0, "ب": 1, "ج": 2, "د": 3, "A": 0, "B": 1, "C": 2, "D": 3}
+LETTERS = {"أ": 0, "إ": 0, "ا": 0, "ب": 1, "ج": 2, "د": 3, "A": 0, "B": 1, "C": 2, "D": 3}
 
 QUIZ_STATE: dict[int, dict] = {}
 TEACH_STATE: dict[int, dict] = {}
@@ -245,6 +245,9 @@ QUIZ_PROMPT = (
 )
 
 
+_AR_OPT = "أإابجد"
+
+
 def parse_quiz(text: str) -> list[dict]:
     qs: list[dict] = []
     cur = None
@@ -253,17 +256,20 @@ def parse_quiz(text: str) -> list[dict]:
         if not line:
             continue
         ma = re.match(
-            r"^(?:الإجابة|الجواب|الحل|Answer|Correct)(?:\s+(?:الصحيحة|الصحيح|answer))?"
-            r"\s*[:：]?\s*[\(\[]?([أ-دA-D])(?![\w])",
+            rf"^(?:الإجابة|الجواب|الحل|Answer|Correct)(?:\s+(?:الصحيحة|الصحيح|answer))?"
+            rf"\s*[:：]?\s*[\(\[]?([{_AR_OPT}A-D])(?![\w])",
             line,
             re.I,
         )
         if ma and cur is not None:
-            cur["ans"] = LETTERS.get(ma.group(1).upper() if ma.group(1).isascii() else ma.group(1))
+            raw_ch = ma.group(1)
+            key = raw_ch.upper() if raw_ch.isascii() else raw_ch
+            cur["ans"] = LETTERS.get(key)
             continue
-        mo = re.match(r"^[\(\[]?([أ-دA-D])[\)\]\.\-]\s*(.+)$", line)
+        mo = re.match(rf"^[\(\[]?([{_AR_OPT}A-D])[\)\]\.\-]\s*(.+)$", line)
         if mo and cur is not None and len(cur["opts"]) < 4:
-            ch = mo.group(1)
+            raw_ch = mo.group(1)
+            ch = raw_ch.upper() if raw_ch.isascii() else raw_ch
             cur["opts"].append((ch, mo.group(2).strip()))
             continue
         mq = re.match(r"^(\d+)\s*[\.\)]\s*(.+)$", line)
@@ -518,7 +524,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 # --------------------------------------------------------------------------
 
 def _db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS history ("
         "chat_id INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, ts REAL NOT NULL)"
@@ -1620,21 +1627,22 @@ def parse_natural_when(text: str):
         t,
     )
     if m:
-        num = float(m.group(1)) if m.group(1) else 1.0
+        has_num = bool(m.group(1))
+        num = float(m.group(1)) if has_num else 1.0
         frac = m.group(2)
         unit = m.group(3)
         cut_end = m.end()
         if not frac:
             post = re.search(
-                r"و\s*(نص|نصف|ربع)", t[m.end(): m.end() + 20]
+                r"^\s*و\s*(نص|نصف|ربع)", t[m.end(): m.end() + 20]
             )
             if post:
                 frac = post.group(1)
                 cut_end = m.end() + post.end()
         if frac in ("نص", "نصف"):
-            num = num * 0.5
+            num = (num + 0.5) if has_num else 0.5
         elif frac == "ربع":
-            num = num * 0.25
+            num = (num + 0.25) if has_num else 0.25
         if unit in ("دقيقتين", "دقيقتان"):
             secs = 120
         elif unit.startswith("دق"):
@@ -1842,7 +1850,8 @@ async def _gemini_call(
     if r.status_code == 429:
         raise GeminiError("الحصة المجانية اليومية خلصت أو صار ازدحام. جرّب بعد شوية.")
     if r.status_code != 200:
-        raise GeminiError(f"خطأ من مزوّد الذكاء الاصطناعي ({r.status_code}): {r.text[:200]}")
+        log.warning("gemini status %s: %s", r.status_code, (r.text or "")[:300])
+        raise GeminiError(f"خطأ من مزوّد الذكاء الاصطناعي ({r.status_code}). جرّب مرة ثانية.")
     data = r.json()
     try:
         parts = data["candidates"][0]["content"]["parts"]
@@ -2020,27 +2029,59 @@ async def vision_reply(chat_id: int, user_parts: list[dict], user_note: str) -> 
     raise GeminiError(str(last_error) if last_error else "ما كدرت أقرا الصورة")
 
 
+_PERSONAL_QUERY_RE = re.compile(
+    r"(?:امتحاني|مستواي|تقدمي|درجاتي|أخطائي|مراجعتي|خطتي|جدولي|اسمي|تذكر|أتذكر|"
+    r"الساعة|الوقت|التاريخ|اليوم|باجر|باچر|امس|أمس|البارحة|سياق الرد|آخر رسالة|"
+    r"my\s+exam|today|tomorrow|what\s+time)",
+    re.I,
+)
+
+
+def _is_truncated(text: str) -> bool:
+    return "الرد انقطع لأنه وصل الحد الأقصى" in (text or "")
+
+
+def _is_cacheable(user_note: str, has_history: bool, has_memory: bool) -> bool:
+    if not user_note or len(user_note.strip()) < CACHE_MIN_LEN:
+        return False
+    if _PERSONAL_QUERY_RE.search(user_note):
+        return False
+    if "سياق الرد" in user_note:
+        return False
+    return True
+
+
+def _is_globally_cacheable(user_note: str, has_memory: bool) -> bool:
+    if has_memory or len((user_note or "").strip()) < 24:
+        return False
+    if "سياق الرد" in user_note or _PERSONAL_QUERY_RE.search(user_note):
+        return False
+    return True
+
+
 async def chat_reply(chat_id: int, user_parts: list[dict], user_note: str) -> str:
     length_pref = get_length_pref(chat_id)
     text_only = all("text" in p for p in user_parts)
-    if text_only:
+    mem = memory_block(chat_id)
+    hist = get_history(chat_id)
+    if text_only and _is_cacheable(user_note, bool(hist), bool(mem)):
         cached = cache_get(chat_id, user_note, length_pref)
-        if cached:
+        if cached and not _is_truncated(cached):
             add_history(chat_id, "user", user_note)
             add_history(chat_id, "model", cached)
             return cached
-        gcached = gcache_get(user_note, length_pref)
-        if gcached:
-            add_history(chat_id, "user", user_note)
-            add_history(chat_id, "model", gcached)
-            return gcached
-    contents = get_history(chat_id) + [{"role": "user", "parts": user_parts}]
+        if _is_globally_cacheable(user_note, bool(mem)):
+            gcached = gcache_get(user_note, length_pref)
+            if gcached and not _is_truncated(gcached):
+                add_history(chat_id, "user", user_note)
+                add_history(chat_id, "model", gcached)
+                return gcached
+    contents = hist + [{"role": "user", "parts": user_parts}]
     system = SYSTEM_CHAT
     hint = LENGTH_HINTS.get(length_pref, "")
     if hint:
         system = system + "\n" + hint
     system = system + "\n" + now_note()
-    mem = memory_block(chat_id)
     if mem:
         system = system + "\n\n" + mem
     answer = await gemini_generate(
@@ -2048,9 +2089,11 @@ async def chat_reply(chat_id: int, user_parts: list[dict], user_note: str) -> st
     )
     add_history(chat_id, "user", user_note)
     add_history(chat_id, "model", answer)
-    if text_only:
-        cache_put(chat_id, user_note, length_pref, answer)
-        gcache_put(user_note, length_pref, answer)
+    if text_only and not _is_truncated(answer):
+        if _is_cacheable(user_note, bool(hist), bool(mem)):
+            cache_put(chat_id, user_note, length_pref, answer)
+        if _is_globally_cacheable(user_note, bool(mem)):
+            gcache_put(user_note, length_pref, answer)
     bump_usage(chat_id, "chat")
     asyncio.create_task(_maybe_extract_memory(chat_id, user_note))
     return answer
@@ -2061,20 +2104,6 @@ GEMINI_STREAM_URL = (
 )
 
 
-def _extract_json(text: str):
-    if not text:
-        return None
-    i = text.find("{")
-    j = text.rfind("}")
-    if i < 0 or j < i:
-        return None
-    try:
-        obj = json.loads(text[i:j + 1])
-    except Exception:
-        return None
-    return obj if isinstance(obj, dict) else None
-
-
 def _live_clean(text: str) -> str:
     return repair_mojibake(fix_arabic_letters(text or ""))
 
@@ -2083,24 +2112,72 @@ def _final_clean(text: str) -> str:
     return repair_mojibake(fix_arabic_letters(strip_md(text or "")))
 
 
+async def _reply_chunks(msg, text: str, first_msg=None) -> None:
+    """Split cleanly on newlines/spaces under Telegram's 4096-char limit."""
+    text = text or ""
+    limit = 3990
+    chunks: list[str] = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = text.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    chunks.append(text)
+    for idx, part in enumerate(chunks):
+        if idx == 0 and first_msg is not None:
+            try:
+                if first_msg.text != part:
+                    await first_msg.edit_text(part)
+                continue
+            except Exception as e:
+                if "not modified" in str(e).lower():
+                    continue
+        if idx:
+            await asyncio.sleep(0.3)
+        await msg.reply_text(part)
+
+
 async def chat_reply_stream(msg, chat_id: int, user_parts: list[dict], user_note: str) -> None:
-    """Reply with a live-updating message (streamed). Falls back to chat_reply on error."""
+    """Reply live (streamed); uses cache + memory; never double-calls Gemini on normal finish."""
     has_image = any(
         isinstance(p, dict) and ("inlineData" in p or "inline_data" in p)
         for p in user_parts
     )
     if has_image or get_model_pref(chat_id) not in ("auto", "gemini"):
         answer = await chat_reply(chat_id, user_parts, user_note)
-        await reply_long(msg, answer)
+        await _reply_chunks(msg, answer)
         return
 
-    contents = get_history(chat_id) + [{"role": "user", "parts": user_parts}]
+    length_pref = get_length_pref(chat_id)
+    text_only = all("text" in p for p in user_parts)
+    mem = memory_block(chat_id)
+    hist = get_history(chat_id)
+    if text_only and _is_cacheable(user_note, bool(hist), bool(mem)):
+        cached = cache_get(chat_id, user_note, length_pref)
+        if cached and not _is_truncated(cached):
+            add_history(chat_id, "user", user_note)
+            add_history(chat_id, "model", cached)
+            bump_usage(chat_id, "chat")
+            await _reply_chunks(msg, cached)
+            return
+        if _is_globally_cacheable(user_note, bool(mem)):
+            gcached = gcache_get(user_note, length_pref)
+            if gcached and not _is_truncated(gcached):
+                add_history(chat_id, "user", user_note)
+                add_history(chat_id, "model", gcached)
+                bump_usage(chat_id, "chat")
+                await _reply_chunks(msg, gcached)
+                return
+
+    contents = hist + [{"role": "user", "parts": user_parts}]
     system = SYSTEM_CHAT
-    hint = LENGTH_HINTS.get(get_length_pref(chat_id), "")
+    hint = LENGTH_HINTS.get(length_pref, "")
     if hint:
         system = system + "\n" + hint
     system = system + "\n" + now_note()
-    mem = memory_block(chat_id)
     if mem:
         system = system + "\n\n" + mem
     body = {
@@ -2116,8 +2193,10 @@ async def chat_reply_stream(msg, chat_id: int, user_parts: list[dict], user_note
     edits = 0
     failed = False
     completed = False
+    rate_limited = False
+    truncated = False
     try:
-        async with httpx.AsyncClient(timeout=180) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=15)) as client:
             async with client.stream(
                 "POST",
                 url,
@@ -2127,7 +2206,11 @@ async def chat_reply_stream(msg, chat_id: int, user_parts: list[dict], user_note
                 },
                 json=body,
             ) as r:
-                if r.status_code != 200:
+                if r.status_code == 429:
+                    rate_limited = True
+                    failed = True
+                    log.warning("stream 429")
+                elif r.status_code != 200:
                     failed = True
                     log.warning(
                         "stream status %s: %s", r.status_code, (await r.aread())[:300]
@@ -2144,13 +2227,21 @@ async def chat_reply_stream(msg, chat_id: int, user_parts: list[dict], user_note
                             continue
                         try:
                             chunk = json.loads(payload)
-                            cand = chunk["candidates"][0]
-                            parts = cand["content"]["parts"]
-                            piece = "".join(p.get("text", "") for p in parts)
-                            if cand.get("finishReason"):
-                                completed = True
+                            cands = chunk.get("candidates") or []
+                            if not cands:
+                                continue
+                            cand = cands[0]
                         except Exception:
                             continue
+                        fr = cand.get("finishReason")
+                        if fr:
+                            completed = True
+                            if fr == "MAX_TOKENS":
+                                truncated = True
+                        parts = (cand.get("content") or {}).get("parts") or []
+                        piece = "".join(
+                            p.get("text", "") for p in parts if isinstance(p, dict)
+                        )
                         if not piece:
                             continue
                         answer += piece
@@ -2170,35 +2261,42 @@ async def chat_reply_stream(msg, chat_id: int, user_parts: list[dict], user_note
         failed = True
 
     if failed or not completed:
-        if live is not None:
+        if rate_limited:
+            try:
+                answer_full = await _any_backup_generate(contents, system, 2048)
+                add_history(chat_id, "user", user_note)
+                add_history(chat_id, "model", answer_full)
+                bump_usage(chat_id, "chat")
+                await _reply_chunks(msg, answer_full, first_msg=live)
+                return
+            except Exception:
+                pass
+        if live is not None and answer:
             try:
                 await live.edit_text(_final_clean(answer)[:4000] + "\n\n⏳ أكمل…")
             except Exception:
                 pass
         answer_full = await chat_reply(chat_id, user_parts, user_note)
-        await reply_long(msg, answer_full)
+        await _reply_chunks(msg, answer_full, first_msg=live)
         return
 
     final = _final_clean(answer)
     if not final:
-        answer = await chat_reply(chat_id, user_parts, user_note)
-        await reply_long(msg, answer)
+        answer_full = await chat_reply(chat_id, user_parts, user_note)
+        await _reply_chunks(msg, answer_full, first_msg=live)
         return
-
+    if truncated:
+        final += "\n\n⚠️ تنبيه: الرد انقطع لأنه وصل الحد الأقصى، فهو ناقص."
     add_history(chat_id, "user", user_note)
     add_history(chat_id, "model", final)
-    if live is None:
-        await reply_long(msg, final)
-        return
-    try:
-        if live.text != final[:4000]:
-            await live.edit_text(final[:4000])
-    except Exception:
-        pass
-    if len(final) > 4000:
-        for i in range(4000, len(final), 3990):
-            await asyncio.sleep(0.3)
-            await msg.reply_text(final[i:i + 3990])
+    if text_only and not truncated:
+        if _is_cacheable(user_note, bool(hist), bool(mem)):
+            cache_put(chat_id, user_note, length_pref, final)
+        if _is_globally_cacheable(user_note, bool(mem)):
+            gcache_put(user_note, length_pref, final)
+    bump_usage(chat_id, "chat")
+    asyncio.create_task(_maybe_extract_memory(chat_id, user_note))
+    await _reply_chunks(msg, final, first_msg=live)
 
 
 # --------------------------------------------------------------------------
@@ -2515,8 +2613,9 @@ def _pptx_text(data: bytes) -> str:
             for n in names:
                 xml = z.read(n).decode("utf-8", "ignore")
                 xml = re.sub(r"</a:p>", "\n", xml)
-                txt = re.sub(r"<[^>]+>", "", xml)
-                txt = txt.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").strip()
+                import html as _html
+
+                txt = _html.unescape(re.sub(r"<[^>]+>", "", xml)).strip()
                 if txt:
                     out.append(txt)
     except Exception:
@@ -2531,7 +2630,9 @@ def _xlsx_text(data: bytes) -> str:
             if "xl/sharedStrings.xml" in z.namelist():
                 sx = z.read("xl/sharedStrings.xml").decode("utf-8", "ignore")
                 for si in re.findall(r"<si>(.*?)</si>", sx, re.S):
-                    shared.append(re.sub(r"<[^>]+>", "", si))
+                    import html as _html
+
+                    shared.append(_html.unescape(re.sub(r"<[^>]+>", "", si)))
             out = []
             sheets = [n for n in z.namelist() if re.match(r"xl/worksheets/sheet\d+\.xml$", n)]
             sheets.sort()
@@ -2586,8 +2687,8 @@ def extract_text(filename: str, data: bytes) -> str:
 
 _GLYPH_MAP = str.maketrans({
     "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-",
-    "\u2212": "-", "\u2190": "-", "\u2192": "-", "\u2194": "-",
-    "\u27f5": "-", "\u27f6": "-", "\u25a1": "-", "\u25aa": "•", "\u25cf": "•",
+    "\u2212": "-", "\u2190": "<-", "\u2192": "->", "\u2194": "<->",
+    "\u27f5": "<-", "\u27f6": "->", "\u25a1": "-", "\u25aa": "•", "\u25cf": "•",
 })
 
 
@@ -2603,7 +2704,7 @@ def clean_markdown(line: str) -> str:
     line = line.replace("**", "").replace("__", "").replace("`", "")
     if line.strip() in ("*", "***", "___", "---"):
         return ""
-    line = re.sub(r"^\s*[*\-]\s+", "• ", line)
+    line = re.sub(r"^(\s*)[*\-]\s+", r"\1• ", line)
     line = re.sub(r"^\s*#+\s*", lambda m: m.group(0).strip() + " ", line)
     return line.rstrip()
 
@@ -2616,21 +2717,34 @@ def clean_answer_key(text: str) -> str:
     head = text[:idx]
     lines = text[idx:].splitlines()
     out = [lines[0]]
+    in_essay = False
     for ln in lines[1:]:
+        st = ln.strip()
+        if st.startswith("#") or any(k in st.lower() for k in ("مقالي", "essay", "short answer")):
+            in_essay = True
+            out.append(ln)
+            continue
+        if in_essay:
+            out.append(ln)
+            continue
         m = re.match(r"\s*(\d+)\s*[\.\)\-:]?\s*(.*)", ln)
         if not m:
             out.append(ln)
             continue
-        rest = m.group(2)
-        letter = None
-        ml = re.search(r"(?<![A-Za-z])([ABCD])(?![A-Za-z])", rest)
-        if ml:
-            letter = ml.group(1)
-        else:
-            ma = re.search(r"([أ-د])(?![\u0600-\u06FF])", rest)
-            if ma:
-                letter = ma.group(1)
-        out.append(f"{m.group(1)}. {letter}" if letter else ln)
+        rest = m.group(2).strip()
+        if re.fullmatch(rf"[\(\[]?([{_AR_OPT}A-D])[\)\]\.\-:]?", rest, re.I):
+            ch = re.search(rf"([{_AR_OPT}A-D])", rest, re.I).group(1)
+            out.append(f"{m.group(1)}. {ch.upper() if ch.isascii() else ch}")
+            continue
+        ml = re.match(r"^[\(\[]?([A-D])[\)\]\.\-:\s]+", rest)
+        if ml and len(rest) <= 120:
+            out.append(f"{m.group(1)}. {ml.group(1)}")
+            continue
+        ma = re.match(rf"^[\(\[]?([{_AR_OPT}])[\)\]\.\-:\s]+", rest)
+        if ma and len(rest) <= 120:
+            out.append(f"{m.group(1)}. {ma.group(1)}")
+            continue
+        out.append(ln)
     return head + "\n".join(out) + "\n"
 
 
@@ -2646,6 +2760,7 @@ def strip_bilingual_options(text: str) -> str:
             nxt = lines[i + 1].strip()
             if (
                 nxt
+                and not nxt.startswith("#")
                 and re.search(r"[\u0600-\u06FF]", nxt)
                 and not re.search(r"[A-Za-z]", nxt)
                 and not re.match(r"^\d+[\.\)]", nxt)
@@ -2921,6 +3036,11 @@ async def build_pdf(notes: str) -> str:
     cell_head = ParagraphStyle(
         "ch", parent=cell, textColor=colors.HexColor("#FFFFFF")
     )
+    cell_l = ParagraphStyle("cl", parent=cell, alignment=0)
+    cell_head_l = ParagraphStyle("chl", parent=cell_l, textColor=colors.HexColor("#FFFFFF"))
+    heading_l = ParagraphStyle("hl", parent=heading, alignment=0)
+    heading2_l = ParagraphStyle("h2l", parent=heading2, alignment=0)
+    body_l = ParagraphStyle("bl", parent=body, alignment=0)
     W = A4[0] - 4 * cm - 12
     story = []
     lines = notes.splitlines()
@@ -2972,11 +3092,19 @@ async def build_pdf(notes: str) -> str:
             continue
         if line.startswith("#"):
             lvl = min(len(line) - len(line.lstrip("#")), 3)
-            hs = heading if lvl == 1 else heading2
-            story.append(Paragraph(rtl_markup(line.lstrip("#").strip(), hs, W - 14), hs))
+            ht = line.lstrip("#").strip()
+            if re.search(r"[\u0600-\u06FF]", ht):
+                hs = heading if lvl == 1 else heading2
+                story.append(Paragraph(rtl_markup(ht, hs, W - 14), hs))
+            else:
+                hs = heading_l if lvl == 1 else heading2_l
+                story.append(Paragraph(esc(ht), hs))
         else:
-            safe = rtl_markup(line, body, W - 14)
-            story.append(Paragraph(safe, body))
+            if re.search(r"[\u0600-\u06FF]", line):
+                safe = rtl_markup(line, body, W - 14)
+                story.append(Paragraph(safe, body))
+            else:
+                story.append(Paragraph(esc(line), body_l))
         story.append(Spacer(1, 4))
         i += 1
     fd, path = tempfile.mkstemp(suffix=".pdf")
@@ -3565,7 +3693,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
         await update.message.reply_text("هذا الأمر للمالك فقط.")
         return
-    vacuum_db()
+    await asyncio.to_thread(vacuum_db)
     await update.message.reply_text(stats_text())
 
 
@@ -4711,6 +4839,7 @@ async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) 
     if len(DOC_CACHE) > 50:
         DOC_CACHE.pop(next(iter(DOC_CACHE)))
     try:
+        RICH_CACHE.pop(chat_id, None)
         RICH_CACHE[chat_id] = await asyncio.to_thread(extract_doc_blocks, fname, data)
         if len(RICH_CACHE) > 20:
             RICH_CACHE.pop(next(iter(RICH_CACHE)))
@@ -4864,22 +4993,33 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ):
         await cmd_review(update, context)
         return
+    is_question = (
+        "؟" in text
+        or "?" in text
+        or bool(re.match(r"^\s*(?:شلون|كيف|شنو|ما\s+هو|ليش|منو)\b", text))
+    )
     if (
-        ("امتحان" in text or "اختبار" in text)
+        not is_question
+        and ("امتحان" in text or "اختبار" in text)
         and any(k in low for k in ("اختيار من متعدد", "اختيار من المتعدد", "mcq"))
         and not is_image_request(text)
     ):
         topic = re.sub(
-            r"(سويلي|سولي|سوي|اعملي|اعمل|اريد|أريد|عطني|اعطني|امتحان|اختبار|"
-            r"اختيار من المتعدد|اختيار من متعدد|mcq|عن|في|لي|بموضوع)",
-            " ", text,
+            r"(?<![\u0621-\u064AA-Za-z])"
+            r"(?:سويلي|سولي|سوي|اعملي|اعمل|اريد|أريد|عطني|اعطني|امتحان|اختبار|"
+            r"اختيار من المتعدد|اختيار من متعدد|mcq|عن|في|لي|بموضوع)"
+            r"(?![\u0621-\u064AA-Za-z])",
+            " ",
+            text,
+            flags=re.I,
         )
-        topic = re.sub(r"\s+", " ", topic).strip() or text
+        topic = re.sub(r"\s+", " ", topic).strip(" :،,-.") or text
         context.args = topic.split()
         await cmd_exam(update, context)
         return
     if (
-        "pdf" in low
+        not is_question
+        and "pdf" in low
         and not is_image_request(text)
         and any(
             k in text
@@ -4917,10 +5057,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             add_history(msg.chat_id, "model", "[صورة مولّدة]")
         return
     if (
-        len(text) < 300
+        not is_question
+        and len(text) < 300
         and any(k in text for k in ("ملخص", "لخص", "تلخيص"))
     ):
-        context.args = text.split()
+        if msg.reply_to_message and msg.reply_to_message.text and len(text.split()) <= 3:
+            context.args = []
+        else:
+            context.args = text.split()
         await cmd_sum(update, context)
         return
     await typing(context, msg.chat_id)
@@ -5531,6 +5675,8 @@ async def run_doc_action(msg, action: str) -> None:
                 await msg.reply_text(str(e))
                 return
             COND_CACHE[chat_id] = condensed
+            if len(COND_CACHE) > 30:
+                COND_CACHE.pop(next(iter(COND_CACHE)))
         text = condensed
     lang = DOC_LANG.get(chat_id, "ar")
     lang_str = LANG_STR.get(lang, LANG_STR["ar"])
@@ -5707,9 +5853,9 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         record_error("document", str(e))
         await msg.reply_text(f"ما كدرت أقرا الملف: {e}")
         return
-    if not text.strip() and (
+    if len(text.strip()) < 50 and (
         (doc.file_name or "").lower().endswith(".pdf") or data[:4] == b"%PDF"
-    ):
+    ) and len(data) <= 14 * 1024 * 1024:
         await msg.reply_text("📄 الملف صور ممسوحة — أقراه بالرؤية، انتظر شوية...")
         text = await pdf_vision_text(data)
     if not text.strip():
@@ -5724,6 +5870,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     COND_CACHE.pop(msg.chat_id, None)
     if len(DOC_CACHE) > 50:
         DOC_CACHE.pop(next(iter(DOC_CACHE)))
+    RICH_CACHE.pop(msg.chat_id, None)
     try:
         RICH_CACHE[msg.chat_id] = await asyncio.to_thread(extract_doc_blocks, doc.file_name or "", data)
         if len(RICH_CACHE) > 20:
@@ -5987,6 +6134,7 @@ async def on_web_app_data(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 def main() -> None:
+    sys.modules.setdefault("bot", sys.modules[__name__])
     if not BOT_TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN is not set")
     if not GEMINI_API_KEY:
