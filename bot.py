@@ -2573,7 +2573,22 @@ def extract_text(filename: str, data: bytes) -> str:
     return repair_mojibake(_decode_bytes(data).strip())
 
 
+_GLYPH_MAP = str.maketrans({
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-",
+    "\u2212": "-", "\u2190": "-", "\u2192": "-", "\u2194": "-",
+    "\u27f5": "-", "\u27f6": "-", "\u25a1": "-", "\u25aa": "•", "\u25cf": "•",
+})
+
+
+def clean_glyphs(text: str) -> str:
+    text = (text or "").translate(_GLYPH_MAP)
+    text = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufe0e\ufe0f\ufffd]", "", text)
+    text = re.sub(r"[\U0001F000-\U0001FAFF]", "", text)
+    return text
+
+
 def clean_markdown(line: str) -> str:
+    line = clean_glyphs(line)
     line = line.replace("**", "").replace("__", "").replace("`", "")
     if line.strip() in ("*", "***", "___", "---"):
         return ""
