@@ -22,6 +22,7 @@ import tempfile
 import sys
 import time
 import urllib.parse
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -2485,6 +2486,69 @@ async def tts_mp3(text: str, lang: str = "ar") -> bytes:
 # file text and documents
 # --------------------------------------------------------------------------
 
+def _decode_bytes(data: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-8", "cp1256", "latin-1"):
+        try:
+            return data.decode(enc)
+        except Exception:
+            continue
+    return data.decode("utf-8", errors="ignore")
+
+
+def _pptx_text(data: bytes) -> str:
+    out = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            names = [n for n in z.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n)]
+            names.sort(key=lambda n: int(re.search(r"(\d+)", n).group(1)))
+            for n in names:
+                xml = z.read(n).decode("utf-8", "ignore")
+                xml = re.sub(r"</a:p>", "\n", xml)
+                txt = re.sub(r"<[^>]+>", "", xml)
+                txt = txt.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").strip()
+                if txt:
+                    out.append(txt)
+    except Exception:
+        return ""
+    return "\n\n".join(out)
+
+
+def _xlsx_text(data: bytes) -> str:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            shared = []
+            if "xl/sharedStrings.xml" in z.namelist():
+                sx = z.read("xl/sharedStrings.xml").decode("utf-8", "ignore")
+                for si in re.findall(r"<si>(.*?)</si>", sx, re.S):
+                    shared.append(re.sub(r"<[^>]+>", "", si))
+            out = []
+            sheets = [n for n in z.namelist() if re.match(r"xl/worksheets/sheet\d+\.xml$", n)]
+            sheets.sort()
+            for n in sheets:
+                sx = z.read(n).decode("utf-8", "ignore")
+                for row in re.findall(r"<row[^>]*>(.*?)</row>", sx, re.S):
+                    cells = []
+                    for attrs, inner in re.findall(r"<c\b([^>]*)>(.*?)</c>", row, re.S):
+                        v = re.search(r"<v>(.*?)</v>", inner)
+                        isx = re.search(r"<is>(.*?)</is>", inner)
+                        val = ""
+                        if isx:
+                            val = re.sub(r"<[^>]+>", "", isx.group(1))
+                        elif v:
+                            val = v.group(1)
+                            if 't="s"' in attrs:
+                                try:
+                                    val = shared[int(val)]
+                                except Exception:
+                                    pass
+                        cells.append(val.strip())
+                    if any(cells):
+                        out.append(" | ".join(cells))
+            return "\n".join(out)
+    except Exception:
+        return ""
+
+
 def extract_text(filename: str, data: bytes) -> str:
     name = (filename or "").lower()
     if name.endswith(".pdf") or data[:4] == b"%PDF":
@@ -2502,7 +2566,11 @@ def extract_text(filename: str, data: bytes) -> str:
             for row in table.rows:
                 parts.append(" | ".join(c.text.strip() for c in row.cells))
         return repair_mojibake("\n".join(parts).strip())
-    return repair_mojibake(data.decode("utf-8", errors="ignore").strip())
+    if name.endswith(".pptx"):
+        return repair_mojibake(_pptx_text(data).strip())
+    if name.endswith(".xlsx"):
+        return repair_mojibake(_xlsx_text(data).strip())
+    return repair_mojibake(_decode_bytes(data).strip())
 
 
 def clean_markdown(line: str) -> str:
@@ -5502,6 +5570,20 @@ async def run_doc_action(msg, action: str) -> None:
                     await msg.reply_text(f"صار خلل أثناء إرسال ملف الـ MCQ، جرب مرة ثانية: {e}")
 
 
+async def pdf_vision_text(data: bytes) -> str:
+    try:
+        return await gemini_generate(
+            [{"role": "user", "parts": [
+                {"inlineData": {"mimeType": "application/pdf", "data": base64.b64encode(data).decode()}},
+                {"text": "استخرج نص هذا الملف كاملاً كما هو، حافظ على العناوين والترقيم، باللغة الأصلية، بلا أي تعليق منك."},
+            ]}],
+            max_tokens=8192,
+        )
+    except Exception as e:
+        log.warning("pdf vision failed: %s", e)
+        return ""
+
+
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -5525,6 +5607,11 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         record_error("document", str(e))
         await msg.reply_text(f"ما كدرت أقرا الملف: {e}")
         return
+    if not text.strip() and (
+        (doc.file_name or "").lower().endswith(".pdf") or data[:4] == b"%PDF"
+    ):
+        await msg.reply_text("📄 الملف صور ممسوحة — أقراه بالرؤية، انتظر شوية...")
+        text = await pdf_vision_text(data)
     if not text.strip():
         await msg.reply_text("الملف ما بيه نص أقراه (يمكن صور ممسوحة).")
         return
