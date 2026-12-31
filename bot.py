@@ -209,6 +209,10 @@ PROMPTS = {
     "pdf": "📕 اكتبلي موضوع الملخص اللي تريده PDF",
     "img": "🎨 اكتبلي وصف الصورة",
     "quiz": "🎯 اكتبلي موضوع الاختبار السريع",
+    "drug": "💊 اكتبلي اسم الدواء (مثلاً: Paracetamol)",
+    "calc": "🧮 اكتب العملية والأرقام (مثلاً: dose 70 15 أو dil 10 5 2 أو pct 5 100)",
+    "compare": "⚖️ اكتب شيئين للمقارنة (مثلاً: Paracetamol vs Ibuprofen)",
+    "think": "🧠 اكتبلي المسألة أو السؤال الصعب",
 }
 
 PENDING = {}
@@ -313,15 +317,21 @@ def model_kb(current: str) -> InlineKeyboardMarkup:
 
 SECTION_KB = ReplyKeyboardMarkup(
     [
-        ["🎯 الاختبارات", "📄 الملفات"],
-        ["📚 الشرح والتلخيص", "🎨 الصور"],
-        ["🗓️ التخطيط", "⏰ التذكيرات"],
-        ["⚙️ الإعدادات", "❓ المساعدة"],
+        ["💊 الصيدلة", "🎯 الاختبارات"],
+        ["📄 الملفات", "📚 الشرح والتلخيص"],
+        ["🎨 الصور", "🗓️ التخطيط"],
+        ["⏰ التذكيرات", "⚙️ الإعدادات"],
+        ["❓ المساعدة"],
     ],
     resize_keyboard=True,
 )
 
 SECTION_TEXTS = {
+    "💊 الصيدلة": (
+        "💊 الصيدلة — اختر من الأزرار:",
+        [[("💊 بطاقة دواء", "m:drug"), ("🧮 حاسبة صيدلانية", "m:calc")],
+         [("⚖️ مقارنة دوائين", "m:compare"), ("🧠 تفكير عميق", "m:think")]],
+    ),
     "🎯 الاختبارات": (
         "🎯 الاختبارات — اختر من الأزرار:",
         [[("🎯 اختبار سريع", "m:quiz"), ("📝 امتحان تجريبي", "m:exam")],
@@ -512,6 +522,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         for rid, text, due in rows:
             lines.append(f"#{rid} — {time.strftime('%m-%d %H:%M', time.localtime(due))} — {text[:60]}")
         await q.message.reply_text("\n".join(lines)[:3900])
+        return
+    if action == "calc":
+        PENDING[chat_id] = "calc"
+        await q.message.reply_text(CALC_USAGE)
         return
     if action in PROMPTS:
         PENDING[chat_id] = action
@@ -2961,7 +2975,7 @@ def build_docx(notes: str) -> str:
                 para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.LEFT
             head_s = line.strip()
             if re.match(r"^\d+\s*[\.\)]", head_s) or re.match(
-                r"^(?:[A-C]|[أ-ج])[\]\)\.]", head_s
+                r"^(?:[A-C]|[أإابج])[\]\)\.]", head_s
             ):
                 try:
                     para.paragraph_format.keep_with_next = True
@@ -3705,7 +3719,8 @@ async def cmd_calc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     kind = args[0].strip().lower()
     nums = [_to_float(a) for a in args[1:]]
-    if any(n is None for n in nums[:3]):
+    need = 3 if kind in ("dil", "تخفيف", "تخفيفي") else 2
+    if len(nums) < need or any(n is None for n in nums[:need]):
         await msg.reply_text(CALC_USAGE)
         return
     bump_usage(update.effective_user.id, "calc")
@@ -3900,6 +3915,8 @@ async def cmd_compare(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     if len(data.get("headers", []) or []) < 3:
         data["headers"] = ["وجه المقارنة", a, b]
+    if not str(data.get("footer") or "").strip():
+        data["footer"] = "@DR_ADM_Bot"
     bump_usage(update.effective_user.id, "compare")
     await table_image.send_table_image(msg, data, caption=f"⚖️ مقارنة: {a} vs {b}")
 
@@ -5280,6 +5297,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "pdf": cmd_pdf,
             "img": cmd_img,
             "quiz": cmd_quiz,
+            "drug": cmd_drug,
+            "calc": cmd_calc,
+            "compare": cmd_compare,
+            "think": cmd_think,
         }.get(pending)
         if handler:
             await handler(update, context)
@@ -6054,7 +6075,7 @@ STRICT_DOC_PROMPT = (
 async def run_doc_action(msg, action: str) -> None:
     chat_id = msg.chat_id
     if action == "strict":
-        if STRICT_DOC.get(chat_id):
+        if STRICT_DOC[chat_id] if chat_id in STRICT_DOC else _strict_load(chat_id):
             STRICT_DOC.pop(chat_id, None)
             _strict_save(chat_id, False)
             await _set_menu_text(
