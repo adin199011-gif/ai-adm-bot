@@ -2127,6 +2127,21 @@ async def _safe_edit(message, text: str) -> bool:
     return False
 
 
+def _extract_json(text: str):
+    if not text:
+        return None
+    t = (text or "").strip()
+    i = t.find("{")
+    j = t.rfind("}")
+    if i < 0 or j < i:
+        return None
+    try:
+        obj = json.loads(t[i:j + 1])
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
 def _live_clean(text: str) -> str:
     return repair_mojibake(fix_arabic_letters(text or ""))
 
