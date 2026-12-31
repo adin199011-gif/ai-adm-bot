@@ -125,17 +125,28 @@ def fix_arabic_letters(text: str) -> str:
 
 
 def repair_mojibake(text: str) -> str:
-    """Fix text where UTF-8 Arabic was decoded as Latin-1."""
+    """Fix text where UTF-8 Arabic was decoded as Latin-1 (also mixed lines)."""
     if not text:
         return text
-    if any(m in text for m in ("Ã", "Ø", "Ù", "ï»", "ïº")):
-        try:
-            fixed = text.encode("latin-1").decode("utf-8")
-            if fixed and fixed != text:
-                return fixed
-        except Exception:
-            return text
-    return text
+    markers = ("Ã", "Ø", "Ù", "ï»", "ïº", "â€")
+    if not any(m in text for m in markers):
+        return text
+    try:
+        fixed = text.encode("latin-1").decode("utf-8")
+        if fixed and fixed != text:
+            return fixed
+    except Exception:
+        pass
+
+    def _fx(w: str) -> str:
+        if any(m in w for m in markers):
+            try:
+                return w.encode("latin-1").decode("utf-8")
+            except Exception:
+                return w
+        return w
+
+    return " ".join(_fx(w) for w in text.split(" "))
 
 
 HELP_TEXT = """أهلاً بك في AI ADM 🤖 — مساعدك للدراسة.
