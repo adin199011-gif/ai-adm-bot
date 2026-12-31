@@ -2106,6 +2106,27 @@ GEMINI_STREAM_URL = (
 )
 
 
+async def _safe_edit(message, text: str) -> bool:
+    for attempt in (0, 1):
+        try:
+            await message.edit_text(text)
+            return True
+        except Exception as e:
+            name = type(e).__name__
+            if "not modified" in str(e).lower():
+                return True
+            if attempt == 0 and name == "RetryAfter":
+                wait = getattr(e, "retry_after", 4) or 4
+                await asyncio.sleep(min(8, float(wait) + 1))
+                continue
+            if attempt == 0 and name in ("TimedOut", "NetworkError"):
+                await asyncio.sleep(2)
+                continue
+            log.warning("edit failed: %s", e)
+            return False
+    return False
+
+
 def _live_clean(text: str) -> str:
     return repair_mojibake(fix_arabic_letters(text or ""))
 
@@ -2132,7 +2153,7 @@ async def _reply_chunks(msg, text: str, first_msg=None) -> None:
         if idx == 0 and first_msg is not None:
             try:
                 if first_msg.text != part:
-                    await first_msg.edit_text(part)
+                    await _safe_edit(first_msg, part)
                 continue
             except Exception as e:
                 if "not modified" in str(e).lower():
@@ -2192,6 +2213,7 @@ async def chat_reply_stream(msg, chat_id: int, user_parts: list[dict], user_note
     answer = ""
     live = None
     last = 0.0
+    last_len = 0
     edits = 0
     failed = False
     completed = False
@@ -2249,14 +2271,18 @@ async def chat_reply_stream(msg, chat_id: int, user_parts: list[dict], user_note
                         answer += piece
                         now = time.time()
                         if live is None and len(answer) >= 25:
-                            live = await msg.reply_text(_live_clean(answer)[:4000] + " ▌")
+                            live = await msg.reply_text(_live_clean(answer)[:4000] + "…")
                             last = now
-                        elif live is not None and now - last >= 1.0 and edits < 60:
-                            try:
-                                await live.edit_text(_live_clean(answer)[:4000] + " ▌")
-                            except Exception:
-                                pass
+                            last_len = len(answer)
+                        elif (
+                            live is not None
+                            and now - last >= 1.8
+                            and edits < 25
+                            and len(answer) - last_len >= 50
+                        ):
+                            await _safe_edit(live, _live_clean(answer)[:4000] + "…")
                             last = now
+                            last_len = len(answer)
                             edits += 1
     except Exception as e:
         log.warning("stream failed: %s", e)
@@ -2274,10 +2300,7 @@ async def chat_reply_stream(msg, chat_id: int, user_parts: list[dict], user_note
             except Exception:
                 pass
         if live is not None and answer:
-            try:
-                await live.edit_text(_final_clean(answer)[:4000] + "\n\n⏳ أكمل…")
-            except Exception:
-                pass
+            await _safe_edit(live, _final_clean(answer)[:4000] + "\n\n⏳ أكمل…")
         answer_full = await chat_reply(chat_id, user_parts, user_note)
         await _reply_chunks(msg, answer_full, first_msg=live)
         return
@@ -3793,6 +3816,56 @@ async def cmd_think(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _reply_chunks(msg, _final_clean(final)[:4000])
 
 
+COMPARE_PROMPT = (
+    "اعمل مقارنة بين شيئين لطالب صيدلة. أعد JSON فقط بهذا الشكل بلا أي شرح:\n"
+    '{"headers":["وجه المقارنة","الاسم الأول","الاسم الثاني"],"rows":[[],[]]}\n'
+    "اجعل 5-6 صفوف قصيرة: الفئة، آلية العمل، الاستخدام، أبرز الأعراض، موانع مهمة، ملاحظة. "
+    "كل خلية 2-6 كلمات عربية. رد بصيغة JSON صحيحة فقط.\n\nالمقارنة: "
+)
+
+
+async def cmd_compare(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    msg = update.message
+    raw = " ".join(context.args or []).strip()
+    if not raw:
+        await msg.reply_text(
+            "⚖️ اكتب شيئين للمقارنة — مثال:\n/compare Paracetamol vs Ibuprofen"
+        )
+        return
+    parts = re.split(r"\s+vs\.?\s+|\s+و\s+|\s+مقابل\s+|\s*مقارنة بين\s*", raw)
+    parts = [p.strip() for p in parts if p.strip()]
+    if len(parts) < 2:
+        await msg.reply_text("اكتبها بهالشكل: /compare الأول vs الثاني")
+        return
+    a, b = parts[0][:60], parts[1][:60]
+    await typing(context, msg.chat_id)
+    try:
+        out = await gemini_generate(
+            [{"role": "user", "parts": [{"text": COMPARE_PROMPT + f"{a} vs {b}"}]}],
+            max_tokens=600,
+            chat_id=None,
+        )
+    except Exception as e:
+        record_error("compare", str(e))
+        await msg.reply_text(f"ما كدرت أسوي المقارنة: {e}")
+        return
+    data = None
+    try:
+        data = _extract_json(out)
+    except Exception:
+        data = None
+    if not isinstance(data, dict) or not data.get("rows"):
+        await msg.reply_text("ما كدرت أطلع المقارنة، جرب مرة ثانية.")
+        return
+    if len(data.get("headers", []) or []) < 3:
+        data["headers"] = ["وجه المقارنة", a, b]
+    bump_usage(update.effective_user.id, "compare")
+    await table_image.send_table_image(msg, data, caption=f"⚖️ مقارنة: {a} vs {b}")
+
+
 async def cmd_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -5198,6 +5271,35 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ):
         await cmd_review(update, context)
         return
+    if STRICT_DOC.get(msg.chat_id) and DOC_CACHE.get(msg.chat_id):
+        await typing(context, msg.chat_id)
+        doc_txt = DOC_CACHE[msg.chat_id]
+        try:
+            strict_ans = await gemini_generate(
+                [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "text": "نص الملزمة:\n"
+                                + doc_txt[:60000]
+                                + "\n\nسؤال الطالب: "
+                                + text[:1500]
+                            }
+                        ],
+                    }
+                ],
+                system=STRICT_DOC_PROMPT,
+                max_tokens=2048,
+                chat_id=None,
+            )
+        except Exception as e:
+            record_error("strict", str(e))
+            strict_ans = f"ما كدرت أجاوب: {e}"
+        add_history(msg.chat_id, "user", text[:2000])
+        add_history(msg.chat_id, "model", strict_ans[:4000])
+        await _reply_chunks(msg, _final_clean(strict_ans)[:4000])
+        return
     is_question = (
         "؟" in text
         or "?" in text
@@ -5762,6 +5864,9 @@ def doc_menu_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("💬 ملخص بالشات", callback_data="d:sum"),
             ],
             [
+                InlineKeyboardButton("📌 من الملزمة فقط", callback_data="d:strict"),
+            ],
+            [
                 InlineKeyboardButton("🃏 بطاقات Word", callback_data="d:fcw"),
                 InlineKeyboardButton("🃏 بطاقات PDF", callback_data="d:fcpdf"),
             ],
@@ -5840,8 +5945,31 @@ async def _set_menu_text(msg, text: str, kb=None) -> None:
             await msg.reply_text(text, reply_markup=kb)
 
 
+STRICT_DOC: dict[int, bool] = {}
+STRICT_DOC_PROMPT = (
+    "أنت مساعد دراسة. اجِب عن سؤال الطالب اعتماداً على نص الملزمة المرفقة فقط. "
+    "إذا المعلومة غير موجودة في الملزمة كول بصراحة: «هذه المعلومة غير موجودة في الملزمة» "
+    "ولا تخمّن ولا تضيف من خارج النص. رد بالعربية بإيجاز."
+)
+
+
 async def run_doc_action(msg, action: str) -> None:
     chat_id = msg.chat_id
+    if action == "strict":
+        if STRICT_DOC.get(chat_id):
+            STRICT_DOC.pop(chat_id, None)
+            await _set_menu_text(
+                msg, "✅ رجع الوضع العادي — أجاوبك من كل مصادر المعرفة.", doc_menu_kb()
+            )
+        else:
+            STRICT_DOC[chat_id] = True
+            await _set_menu_text(
+                msg,
+                "📌 وضع «من الملزمة فقط» شغال — اسألني أي شي من هذا الملف وأجاوبك منه حصراً، "
+                "وإذا المعلومة مو موجودة أكلك بصراحة. اضغط الزر مرة ثانية للإلغاء.",
+                doc_menu_kb(),
+            )
+        return
     if action.startswith("lang_"):
         lang = action[5:]
         if lang in LANG_STR:
@@ -6275,6 +6403,7 @@ async def _post_init(application: Application) -> None:
                 BotCommand("start", "ابدأ — الأقسام"),
                 BotCommand("help", "المساعدة"),
                 BotCommand("think", "حل مسألة بالتفكير العميق"),
+                BotCommand("compare", "صورة مقارنة بين شيئين"),
                 BotCommand("calc", "حاسبة صيدلانية"),
                 BotCommand("drug", "بطاقة دواء للمراجعة"),
                 BotCommand("teach", "جلسة تعليمية"),
@@ -6380,6 +6509,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("think", cmd_think))
+    app.add_handler(CommandHandler("compare", cmd_compare))
     app.add_handler(CommandHandler("calc", cmd_calc))
     app.add_handler(CommandHandler("drug", cmd_drug))
     app.add_handler(CommandHandler("teach", cmd_teach))
