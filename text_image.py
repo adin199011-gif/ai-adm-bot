@@ -70,6 +70,7 @@ def render_text_png(data: dict) -> bytes:
     footer = str(data.get("footer") or "").strip()
     if not lines:
         raise ValueError("empty text")
+    theme = str(data.get("theme") or "light").strip().lower()
 
     # raqm shapes Arabic itself and keeps the harakat in place
     raqm = features.check("raqm")
@@ -105,14 +106,28 @@ def render_text_png(data: dict) -> bytes:
     tail = (70 if source else 0) + (90 if footer else 0)
     H = head + body_h + tail + 190
 
-    paper = (250, 246, 234)
-    ink = (34, 52, 44)
-    gold = (176, 140, 88)
-    green = (44, 88, 70)
+    if theme == "dark":
+        paper = (18, 26, 38)
+        ink = (232, 232, 222)
+        gold = (214, 176, 108)
+        green = (140, 208, 176)
+        inner = (60, 78, 96)
+    elif theme == "gold":
+        paper = (28, 22, 14)
+        ink = (255, 232, 176)
+        gold = (222, 176, 92)
+        green = (255, 214, 130)
+        inner = (110, 86, 48)
+    else:
+        paper = (250, 246, 234)
+        ink = (34, 52, 44)
+        gold = (176, 140, 88)
+        green = (44, 88, 70)
+        inner = (200, 172, 128)
     img = Image.new("RGB", (W, H), paper)
     d = ImageDraw.Draw(img)
     d.rectangle([30, 30, W - 30, H - 30], outline=gold, width=4)
-    d.rectangle([48, 48, W - 48, H - 48], outline=(200, 172, 128), width=2)
+    d.rectangle([48, 48, W - 48, H - 48], outline=inner, width=2)
 
     y = 80
     if title:
@@ -151,6 +166,13 @@ async def text_card_from_request(msg, prompt: str) -> bool:
         data = _extract_json(raw)
         if not data or not data.get("lines"):
             return False
+        low = prompt.lower()
+        if any(w in low for w in ("داكن", "غامق", "ليلي", "اسود", "أسود", "dark")):
+            data["theme"] = "dark"
+        elif any(w in low for w in ("ذهبي", "gold")):
+            data["theme"] = "gold"
+        else:
+            data["theme"] = "light"
         await bot._ensure_pdf_font()
         await bot._ensure_pdf_bold()
         png = render_text_png(data)
