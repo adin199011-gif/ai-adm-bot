@@ -2701,6 +2701,32 @@ def build_docx(notes: str) -> str:
         doc.styles["Normal"].font.size = Pt(12)
     except Exception:
         pass
+    try:
+        from docx.oxml.ns import qn
+    except Exception:
+        qn = None
+
+    def _rtl_para(para) -> None:
+        if qn is None:
+            return
+        try:
+            pPr = para._p.get_or_add_pPr()
+            if pPr.find(qn("w:bidi")) is None:
+                pPr.append(pPr.makeelement(qn("w:bidi"), {}))
+            for run in para.runs:
+                rPr = run._element.get_or_add_rPr()
+                rf = rPr.find(qn("w:rFonts"))
+                if rf is None:
+                    rf = rPr.makeelement(qn("w:rFonts"), {})
+                    rPr.append(rf)
+                rf.set(qn("w:cs"), "Arial")
+                rf.set(qn("w:szCs"), "24")
+        except Exception:
+            pass
+
+    def _is_ar(text: str) -> bool:
+        return bool(re.search(r"[\u0600-\u06FF]", text or ""))
+
     lines = notes.splitlines()
     i = 0
     while i < len(lines):
@@ -2724,10 +2750,24 @@ def build_docx(notes: str) -> str:
                     table.style = "Light Grid Accent 1"
                 except Exception:
                     pass
+                if rows and sum(1 for r0 in rows for c0 in r0 if _is_ar(c0)) > sum(
+                    1 for r0 in rows for c0 in r0 if not _is_ar(c0) and c0.strip()
+                ):
+                    try:
+                        table._tbl.tblPr.append(table._tbl.tblPr.makeelement(qn("w:bidiVisual"), {}))
+                    except Exception:
+                        pass
                 for ri, row in enumerate(rows):
                     cs = table.add_row().cells
                     for ci in range(ncol):
-                        cs[ci].text = row[ci] if ci < len(row) else ""
+                        val = row[ci] if ci < len(row) else ""
+                        cs[ci].text = val
+                        for para in cs[ci].paragraphs:
+                            if _is_ar(val):
+                                para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                                _rtl_para(para)
+                            elif val.strip():
+                                para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.LEFT
                         if ri == 0:
                             for para in cs[ci].paragraphs:
                                 for run in para.runs:
@@ -2739,6 +2779,11 @@ def build_docx(notes: str) -> str:
             text = line.lstrip("#").strip()
             doc.add_heading(text, level=level)
             para = doc.paragraphs[-1]
+            if _is_ar(text):
+                para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                _rtl_para(para)
+            else:
+                para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.LEFT
             rgb = DOCX_HEADING_COLORS.get(level)
             if rgb:
                 for run in para.runs:
@@ -2746,7 +2791,11 @@ def build_docx(notes: str) -> str:
         else:
             indent = len(line) - len(line.lstrip(" "))
             para = doc.add_paragraph(line.strip())
-            para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            if _is_ar(line):
+                para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                _rtl_para(para)
+            else:
+                para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.LEFT
             if indent:
                 try:
                     para.paragraph_format.left_indent = Cm(min(indent, 10) * 0.4)
