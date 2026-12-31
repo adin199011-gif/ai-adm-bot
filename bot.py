@@ -3626,6 +3626,173 @@ async def cmd_usage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("\n".join(lines)[:3900])
 
 
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫", "0123456789.")
+
+
+def _to_float(txt: str):
+    try:
+        return float((txt or "").replace("٫", ".").translate(_AR_DIGITS))
+    except Exception:
+        return None
+
+
+CALC_USAGE = (
+    "🧮 حاسبة صيدلانية سريعة — اكتب الأرقام بهذا الترتيب:\n\n"
+    "• الجرعة حسب الوزن: /calc dose 70 15\n"
+    "  (الوزن 70 كغم × الجرعة 15 ملغ/كغم)\n"
+    "• التخفيف: /calc dil 10 5 2\n"
+    "  (C1=10% ، V1=5 مل ، C2=2% → يعطيك الحجم النهائي)\n"
+    "• النسبة المئوية: /calc pct 5 100\n"
+    "  (5 غم مذابة بـ100 مل)\n\n"
+    "الأرقام العربية والمعدودة مقبولة."
+)
+
+
+async def cmd_calc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    msg = update.message
+    args = [a for a in (context.args or []) if a.strip()]
+    if len(args) < 3:
+        await msg.reply_text(CALC_USAGE)
+        return
+    kind = args[0].strip().lower()
+    nums = [_to_float(a) for a in args[1:]]
+    if any(n is None for n in nums[:3]):
+        await msg.reply_text(CALC_USAGE)
+        return
+    bump_usage(update.effective_user.id, "calc")
+    if kind in ("dose", "جرعة", "جرعه"):
+        w, d = nums[0], nums[1]
+        total = w * d
+        out = f"💊 الجرعة: {w:g} كغم × {d:g} ملغ/كغم = {total:g} ملغ للجرعة الواحدة"
+        if len(nums) > 2 and nums[2]:
+            out += f"\n(إذا الجرعات باليوم {nums[2]:g}: المجموع اليومي {total * nums[2]:g} ملغ)"
+        await msg.reply_text(out)
+        return
+    if kind in ("dil", "تخفيف", "تخفيفي"):
+        c1, v1, c2 = nums[0], nums[1], nums[2]
+        if c2 == 0:
+            await msg.reply_text("التركيز النهائي لا يصير صفر.")
+            return
+        v2 = c1 * v1 / c2
+        add = v2 - v1
+        await msg.reply_text(
+            f"🧪 التخفيف: C1×V1 = C2×V2\n"
+            f"{c1:g}% × {v1:g} مل = {c2:g}% × V2\n"
+            f"الحجم النهائي V2 = {v2:g} مل\n"
+            f"يعني تضيف مذيب {add:g} مل وتوصل الحجم إلى {v2:g} مل"
+        )
+        return
+    if kind in ("pct", "نسبة", "نسبه"):
+        mass, vol = nums[0], nums[1]
+        if vol == 0:
+            await msg.reply_text("الحجم لا يصير صفر.")
+            return
+        pct = mass / vol * 100
+        await msg.reply_text(
+            f"📊 التركيز: ({mass:g} ÷ {vol:g}) × 100 = {pct:g}% (وزن/حجم)"
+        )
+        return
+    await msg.reply_text(CALC_USAGE)
+
+
+DRUG_PROMPT = (
+    "أنت صيدلاني يكتب بطاقة مراجعة دواء لطالب صيدلة. عن الدواء التالي اكتب بالعربية، "
+    "بنص عادي بسيط بدون أي رموز مثل ** أو # أو جداول ماركداون، بهذا الترتيب بالضبط:\n"
+    "💊 الاسم العلمي:\n"
+    "💊 المجموعة الدوائية:\n"
+    "💊 آلية العمل (سطرين مختصرين):\n"
+    "💊 الاستخدامات الأساسية (3-5 نقاط قصيرة):\n"
+    "💊 أهم الأعراض الجانبية (3-5):\n"
+    "💊 موانع الاستخدام (2-4):\n"
+    "💊 أهم التداخلات الدوائية (2-4):\n"
+    "إذا الاسم غير معروف أو مو دواء اذكر ذلك بصراحة ولا تخترع.\n\nالدواء: "
+)
+
+
+async def cmd_drug(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    msg = update.message
+    name = " ".join(context.args or []).strip()
+    if not name:
+        await msg.reply_text(
+            "💊 اكتب اسم الدواء بعد الأمر — مثال: /drug Paracetamol\n"
+            "أو /drug ميتفورمين"
+        )
+        return
+    key = "drug:" + name.lower()[:120]
+    cached = gcache_get(key, "long")
+    if cached:
+        await msg.reply_text(cached + "\n\n🎓 للمراجعة والدراسة فقط")
+        return
+    await typing(context, msg.chat_id)
+    try:
+        out = await gemini_generate(
+            [{"role": "user", "parts": [{"text": DRUG_PROMPT + name[:100]}]}],
+            max_tokens=1200,
+            chat_id=None,
+        )
+    except Exception as e:
+        record_error("drug", str(e))
+        await msg.reply_text(f"ما كدرت أطلع البطاقة: {e}")
+        return
+    out = _final_clean(out).strip()
+    if len(out) < 40:
+        await msg.reply_text("ما كدرت أطلع بطاقة موثوقة لهذا الاسم، جرب الاسم العلمي بالإنجليزية.")
+        return
+    gcache_put(key, "long", out)
+    bump_usage(update.effective_user.id, "drug")
+    await msg.reply_text(out[:3900] + "\n\n🎓 للمراجعة والدراسة فقط")
+
+
+THINK_SYS = (
+    "أنت مدرّس دقيق يحل المسائل خطوة بخطوة باللغة العربية. "
+    "أظهر الخطوات بترتيب واضح، تحقق من وحدات القياس، واذكر الجواب النهائي بسطر منفصل."
+)
+
+
+async def cmd_think(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return await deny(update)
+    touch_user(update)
+    msg = update.message
+    q = " ".join(context.args or []).strip()
+    if not q:
+        await msg.reply_text(
+            "🧠 اكتب السؤال بعد الأمر — مثال:\n"
+            "/think كم مل من محلول 5% يلزم لتحضير 100 مل بتركيز 0.5%؟"
+        )
+        return
+    await typing(context, msg.chat_id)
+    try:
+        draft = await gemini_generate(
+            [{"role": "user", "parts": [{"text": q[:1500]}]}],
+            system=THINK_SYS,
+            max_tokens=1500,
+            chat_id=None,
+        )
+        await msg.reply_text("🧠 راجعت الحل والنتيجة...")
+        final = await gemini_generate(
+            [{"role": "user", "parts": [{"text":
+                "راجع الحل التالي لسؤال الطالب، وتأكد من الحساب والوحدات والمنطق، وصحح أي خطأ، "
+                "ثم أعطني الحل النهائي الصحيح خطوة بخطوة دون ذكر أنك راجعت شيئاً.\n\n"
+                + "السؤال: " + q[:800] + "\n\nالحل المبدئي:\n" + draft[:2000]}]}],
+            system=THINK_SYS,
+            max_tokens=1500,
+            chat_id=None,
+        )
+    except Exception as e:
+        record_error("think", str(e))
+        await msg.reply_text(f"ما كدرت أفكر بهاي المسألة: {e}")
+        return
+    bump_usage(update.effective_user.id, "think")
+    await _reply_chunks(msg, _final_clean(final)[:4000])
+
+
 async def cmd_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return await deny(update)
@@ -6107,6 +6274,9 @@ async def _post_init(application: Application) -> None:
             [
                 BotCommand("start", "ابدأ — الأقسام"),
                 BotCommand("help", "المساعدة"),
+                BotCommand("think", "حل مسألة بالتفكير العميق"),
+                BotCommand("calc", "حاسبة صيدلانية"),
+                BotCommand("drug", "بطاقة دواء للمراجعة"),
                 BotCommand("teach", "جلسة تعليمية"),
                 BotCommand("quiz", "اختبار سريع MCQ"),
                 BotCommand("exam", "امتحان تجريبي"),
@@ -6209,6 +6379,9 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("think", cmd_think))
+    app.add_handler(CommandHandler("calc", cmd_calc))
+    app.add_handler(CommandHandler("drug", cmd_drug))
     app.add_handler(CommandHandler("teach", cmd_teach))
     app.add_handler(CommandHandler("stopteach", cmd_stopteach))
     app.add_handler(CommandHandler("usage", cmd_usage))
