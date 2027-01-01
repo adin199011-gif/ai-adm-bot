@@ -16,7 +16,7 @@ TEXT_CARD_PROMPT = (
     "القواعد: title عنوان قصير أقل من 40 حرفاً؛ lines النص كاملاً مقسماً أسطراً قصيرة 25-35 حرفاً للسطر وبلا أرقام آيات؛ "
     "وإذا كان الطلب ملخصاً أو نقاطاً اجعل كل نقطة سطراً يبدأ بعلامة • وعدد الأسطر 5-9 كحد أقصى؛ "
     "وإذا كان آية أو دعاء فحافظ على النص والتشكيل كما هو؛ source سطر صغير أو فارغ؛ footer سطر ختامي قصير أو فارغ. "
-    "إذا الطلب مو طلب كتابة نص عربي أعد {} فقط.\n\n"
+    "إذا كان الطلب بالإنجليزية فاكتب title و lines بالإنجليزية. إذا الطلب مو طلب كتابة نص أعد {} فقط.\n\n"
 )
 
 # whole words only: "بيت" (house) and "نص" (half) must not count
@@ -27,6 +27,7 @@ CARD_RE = re.compile(
     r"ملخص|خلاصة|تلخيص|مقولة|عبارة|عبارات|جملة|بطاقة نصية|نقاط|كلام)"
     r"(?![\u0621-\u064A])"
     r"|^\s*(?:حديث|شعر|ملخص)(?![\u0621-\u064A])"
+    r"|(?i)\b(?:summary|cram notes|study card|notes card|quote card|flashcard)\b"
 )
 
 
@@ -86,8 +87,8 @@ def render_text_png(data: dict) -> bytes:
             return ImageFont.load_default()
 
     def put(y_mid, s, font, color):
-        extra = {"direction": "rtl", "language": "ar"} if raqm else {}
-        shaped = s if raqm else _ar_shape(s)
+        extra = {"direction": "rtl", "language": "ar"} if (raqm and is_ar) else {}
+        shaped = s if (raqm or not is_ar) else _ar_shape(s)
         size = font.size
         # shrink a long line until it fits inside the frame
         while size > 24 and d.textlength(shaped, font=font, **extra) > W - 150:
@@ -95,9 +96,18 @@ def render_text_png(data: dict) -> bytes:
             font = font.font_variant(size=size)
         d.text((W // 2, y_mid), shaped, font=font, fill=color, anchor="mm", **extra)
 
-    f_title = _font(bot.PDF_BOLD_PATH, 72)
-    f_line = _font(bot.PDF_FONT_PATH, 50)
-    f_small = _font(bot.PDF_FONT_PATH, 38)
+    all_text = title + "".join(lines) + source + footer
+    is_ar = any("\u0600" <= ch <= "\u06FF" for ch in all_text)
+    lat_b = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    lat_r = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    if is_ar:
+        f_title = _font(bot.PDF_BOLD_PATH, 72)
+        f_line = _font(bot.PDF_FONT_PATH, 50)
+        f_small = _font(bot.PDF_FONT_PATH, 38)
+    else:
+        f_title = _font(lat_b, 62)
+        f_line = _font(lat_r, 44)
+        f_small = _font(lat_r, 34)
 
     W = 1080
     line_h = 84
