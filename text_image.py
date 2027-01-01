@@ -27,7 +27,7 @@ CARD_RE = re.compile(
     r"ملخص|خلاصة|تلخيص|مقولة|عبارة|عبارات|جملة|بطاقة نصية|نقاط|كلام)"
     r"(?![\u0621-\u064A])"
     r"|^\s*(?:حديث|شعر|ملخص)(?![\u0621-\u064A])"
-    r"|(?i)\b(?:summary|cram notes|study card|notes card|quote card|flashcard)\b"
+    r"|(?i:\b(?:summary|cram notes|study card|notes card|quote card|flashcard)\b)"
 )
 
 
