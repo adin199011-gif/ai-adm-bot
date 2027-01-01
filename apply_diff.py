@@ -1,4 +1,4 @@
-"""One-time apply: /img also builds text cards for summaries/phrases. Self-deletes via workflow."""
+"""One-time apply: /img also builds text cards. Idempotent; never blocks the bot run."""
 import base64
 import gzip
 import re
@@ -9,6 +9,7 @@ DIFF = gzip.decompress(base64.b64decode(B64)).decode("utf-8")
 
 parts = re.split(r"(?m)^@@.*?@@.*$", DIFF)[1:]
 text = open("bot.py", encoding="utf-8").read()
+done = False
 for p in parts:
     old, new = [], []
     for l in p.splitlines(keepends=True):
@@ -24,10 +25,15 @@ for p in parts:
     o = "".join(old)
     n = "".join(new)
     idx = text.find(o)
-    if idx < 0:
+    if idx >= 0:
+        text = text[:idx] + n + text[idx + len(o):]
+        done = True
+    elif n and n in text:
+        print("already applied")
+    else:
         print("HUNK NOT FOUND")
         sys.exit(1)
-    text = text[:idx] + n + text[idx + len(o):]
-compile(text, "bot.py", "exec")
-open("bot.py", "w", encoding="utf-8").write(text)
-print("applied ok")
+if done:
+    compile(text, "bot.py", "exec")
+    open("bot.py", "w", encoding="utf-8").write(text)
+print("apply ok")
