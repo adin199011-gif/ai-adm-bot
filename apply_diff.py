@@ -1,39 +1,39 @@
-"""One-time apply: /img also builds text cards. Idempotent; never blocks the bot run."""
-import base64
-import gzip
-import re
+"""One-time apply: /img builds text cards for summaries/phrases and routes Arabic text through the gold overlay. Idempotent; never blocks the bot run."""
 import sys
 
-B64 = "H4sIAPLoNmsC/32QTU7DMBCF9znFqKtUaVIhUSS6Cgsu0AtYbjxJrSZxcJxCloiCKsQtWLQUCcSCBTexb4OT/qpIeDOe8XvvG9n3faD9sVBBUTue58F414Qh+IOzwXnvAry2XkIYOrA79JZyBVmZBBKLtCYK75Tb0UvzoNd6BWahv8092H5uLwv9pd9Ar/SP/tzMXs2jnb2ALe9mPoQ+zxLQH2Zunq3SPFntUq873QNQoqpk7hzBVV3wPHEjkTfwXrtMNKGKcNZ1vEbHY2ieCM9ogkEqxLQkKZ9iuy2JqGRuIUVWqO5wY9iatvkH615PYqsnEm8qLJVriT34m3C6rk0kVyMyug5KpDKa7KBAc7ZlESrpmEdEzFCmtN5gT/L/+YpWTkpVMS4sJGfHAVXBqMIA4xgjxWdIqhJlwNk+2vkFzIEFdgYCAAA="
-DIFF = gzip.decompress(base64.b64decode(B64)).decode("utf-8")
+OLD = """    await typing(context, msg.chat_id)
+    await image_studio.send_image(msg, update.effective_user.id, prompt)
 
-parts = re.split(r"(?m)^@@.*?@@.*$", DIFF)[1:]
+
+async def improve_photo(
+"""
+
+NEW = """    await typing(context, msg.chat_id)
+    if text_image.looks_like_text_card(prompt):
+        if await text_image.text_card_from_request(msg, prompt):
+            add_history(msg.chat_id, "user", prompt[:2000])
+            add_history(msg.chat_id, "model", "[صورة نص مرسوم]")
+            return
+    if _AR_RE.search(prompt) and await _arabic_overlay_image(msg, prompt):
+        add_history(msg.chat_id, "user", prompt[:2000])
+        add_history(msg.chat_id, "model", "[صورة مع كتابة عربية]")
+        return
+    if await image_studio.send_image(msg, update.effective_user.id, prompt):
+        add_history(msg.chat_id, "user", prompt[:2000])
+        add_history(msg.chat_id, "model", "[صورة مولّدة]")
+
+
+async def improve_photo(
+"""
+
 text = open("bot.py", encoding="utf-8").read()
-done = False
-for p in parts:
-    old, new = [], []
-    for l in p.splitlines(keepends=True):
-        if l.startswith("@@"):
-            continue
-        if l.startswith("-"):
-            old.append(l[1:])
-        elif l.startswith("+"):
-            new.append(l[1:])
-        elif l.startswith(" "):
-            old.append(l[1:])
-            new.append(l[1:])
-    o = "".join(old)
-    n = "".join(new)
-    idx = text.find(o)
-    if idx >= 0:
-        text = text[:idx] + n + text[idx + len(o):]
-        done = True
-    elif n and n in text:
-        print("already applied")
-    else:
-        print("HUNK NOT FOUND")
-        sys.exit(1)
-if done:
+if NEW in text:
+    print("already applied")
+elif text.count(OLD) == 1:
+    text = text.replace(OLD, NEW, 1)
     compile(text, "bot.py", "exec")
     open("bot.py", "w", encoding="utf-8").write(text)
-print("apply ok")
+    print("applied ok")
+else:
+    print("HUNK NOT FOUND")
+sys.exit(0)
