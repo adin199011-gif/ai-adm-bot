@@ -5160,7 +5160,18 @@ async def cmd_img(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text("اكتب وصف الصورة بعد الأمر، مثل: /img خلية نبات")
         return
     await typing(context, msg.chat_id)
-    await image_studio.send_image(msg, update.effective_user.id, prompt)
+    if text_image.looks_like_text_card(prompt):
+        if await text_image.text_card_from_request(msg, prompt):
+            add_history(msg.chat_id, "user", prompt[:2000])
+            add_history(msg.chat_id, "model", "[صورة نص مرسوم]")
+            return
+    if _AR_RE.search(prompt) and await _arabic_overlay_image(msg, prompt):
+        add_history(msg.chat_id, "user", prompt[:2000])
+        add_history(msg.chat_id, "model", "[صورة مع كتابة عربية]")
+        return
+    if await image_studio.send_image(msg, update.effective_user.id, prompt):
+        add_history(msg.chat_id, "user", prompt[:2000])
+        add_history(msg.chat_id, "model", "[صورة مولّدة]")
 
 
 async def improve_photo(
