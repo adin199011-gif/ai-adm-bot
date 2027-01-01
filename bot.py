@@ -32,6 +32,7 @@ import image_studio
 import review_nudge
 import smart_buttons
 import traps
+import iq_questions
 import table_image
 import text_image
 from deep_translator import GoogleTranslator
@@ -6774,6 +6775,7 @@ def main() -> None:
     review_nudge.register(app, this)
     smart_buttons.register(app, sys.modules[__name__])
     traps.register(app, sys.modules[__name__])
+    iq_questions.register(app, sys.modules[__name__])
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
