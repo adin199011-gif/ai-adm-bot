@@ -2167,7 +2167,8 @@ def _final_clean(text: str) -> str:
 
 async def _reply_chunks(msg, text: str, first_msg=None) -> None:
     """Split cleanly on newlines/spaces under Telegram's 4096-char limit."""
-    text = text or ""
+    full = text or ""
+    text = full
     limit = 3990
     chunks: list[str] = []
     while len(text) > limit:
