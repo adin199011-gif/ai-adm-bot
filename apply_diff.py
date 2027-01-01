@@ -1,26 +1,20 @@
-"""One-time apply: wire photo_quiz."""
+"""One-time apply: widen photo_quiz caption regex (hamza variants)."""
 import sys
 
-t = open("bot.py", encoding="utf-8").read()
-
-if "import photo_quiz" not in t:
-    old = "import iq_questions\n"
-    if old not in t:
-        print("IMPORT HUNK NOT FOUND")
-        sys.exit(1)
-    t = t.replace(old, "import iq_questions\nimport photo_quiz\n", 1)
-
-if "photo_quiz.register(" not in t:
-    old = "    iq_questions.register(app, sys.modules[__name__])\n"
-    if old not in t:
-        print("REGISTER HUNK NOT FOUND")
-        sys.exit(1)
-    t = t.replace(
-        old,
-        old + "    photo_quiz.register(app, sys.modules[__name__])\n",
-        1,
-    )
-
-compile(t, "bot.py", "exec")
-open("bot.py", "w", encoding="utf-8").write(t)
+s = open("photo_quiz.py", encoding="utf-8").read()
+old_start = s.find("QUIZ_CAP_RE = re.compile(")
+old_end = s.find("\n", s.find(", re.I", old_start) if ", re.I" in s[old_start:old_start+200] else old_start)
+if old_start < 0:
+    print("NOT FOUND")
+    sys.exit(1)
+# replace whole line(s) until the closing ", re.I,\n)"
+end_marker = ", re.I,\n)"
+if end_marker in s[old_start:old_start+400]:
+    end_idx = s.find(end_marker, old_start) + len(end_marker)
+else:
+    end_idx = s.find("\n", old_start)
+new = 'QUIZ_CAP_RE = re.compile(r"(?:[اأإ]متحن|[اأإ]ختبر|[اأإ]ختبار|[اأإ]متحان|[اأإ]سئلة|اسئلة|mcq|quiz|test\\s*me)", re.I)'
+s = s[:old_start] + new + s[end_idx:]
+compile(s, "photo_quiz.py", "exec")
+open("photo_quiz.py", "w", encoding="utf-8").write(s)
 print("applied ok")
