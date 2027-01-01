@@ -29,18 +29,19 @@ jobs:
             openssl enc -d -aes-256-cbc -pbkdf2 -in ai_adm.sqlite3.enc -out ai_adm.sqlite3 -pass env:PASS || { rm -f ai_adm.sqlite3; echo "::error::decrypt failed, database left untouched"; exit 1; }
           fi
       - run: pip install -r requirements.txt
-      - name: Apply patch and self-clean
+      - name: Apply pending bot.py patch
         continue-on-error: true
         run: |
-          python apply_diff.py || true
-          cp .github/workflows/bot.yml.clean .github/workflows/bot.yml || true
-          git config user.email "actions@users.noreply.github.com"
-          git config user.name "ai-adm-bot"
-          git rm -q apply_diff.py .github/workflows/bot.yml.clean || git rm -q apply_diff.py .github/workflows/bot.yml.clean --ignore-unmatch || true
-          git add bot.py .github/workflows/bot.yml || true
-          git commit -m "bot.py: /img builds text cards for summaries/phrases; workflow cleaned" || true
-          git pull --rebase --autostash || true
-          git push || true
+          if [ -f apply_diff.py ]; then
+            python apply_diff.py || true
+            git config user.email "actions@users.noreply.github.com"
+            git config user.name "ai-adm-bot"
+            git rm -q apply_diff.py || true
+            git add bot.py || true
+            git commit -m "bot.py: /img builds text cards for summaries/phrases" || true
+            git pull --rebase --autostash || true
+            git push || true
+          fi
       - name: Run bot
         env:
           TZ: Asia/Baghdad
