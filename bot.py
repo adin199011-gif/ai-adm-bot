@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import image_studio
 import review_nudge
+import smart_buttons
 import table_image
 import text_image
 from deep_translator import GoogleTranslator
@@ -2178,21 +2179,31 @@ async def _reply_chunks(msg, text: str, first_msg=None) -> None:
         chunks.append(text[:cut])
         text = text[cut:].lstrip("\n")
     chunks.append(text)
+    last_msg = None
     for idx, part in enumerate(chunks):
         if idx == 0 and first_msg is not None:
             try:
                 if first_msg.text != part:
-                    if not await _safe_edit(first_msg, part):
-                        await msg.reply_text(part)
+                    if await _safe_edit(first_msg, part):
+                        last_msg = first_msg
+                    else:
+                        last_msg = await msg.reply_text(part)
+                else:
+                    last_msg = first_msg
                 continue
             except Exception as e:
                 if "not modified" in str(e).lower():
+                    last_msg = first_msg
                     continue
-                await msg.reply_text(part)
+                last_msg = await msg.reply_text(part)
                 continue
         if idx:
             await asyncio.sleep(0.3)
-        await msg.reply_text(part)
+        last_msg = await msg.reply_text(part)
+    try:
+        await smart_buttons.maybe_attach(msg, last_msg, full)
+    except Exception as e:
+        log.debug("smart_buttons attach failed: %s", e)
 
 
 async def chat_reply_stream(msg, chat_id: int, user_parts: list[dict], user_note: str) -> None:
@@ -6756,6 +6767,7 @@ def main() -> None:
     this = sys.modules[__name__]
     image_studio.register(app, this)  # must come before the catch-all on_callback
     review_nudge.register(app, this)
+    smart_buttons.register(app, sys.modules[__name__])
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
